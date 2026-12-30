@@ -1,0 +1,684 @@
+use crate::model::{LaunchMode, LaunchProfile, ModelEntry, RunningRecord};
+use crate::store;
+use chrono::Utc;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub const MAX_LOG_LINES: usize = 1500;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceStatus {
+    Starting,
+    Running,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotTelemetry {
+    pub total_slots: usize,
+    pub busy_slots: usize,
+    pub kv_used_tokens: u64,
+    pub kv_total_tokens: u64,
+}
+
+impl SlotTelemetry {
+    pub fn kv_fill_pct(&self) -> f32 {
+        if self.kv_total_tokens == 0 {
+            0.0
+        } else {
+            ((self.kv_used_tokens as f64 / self.kv_total_tokens as f64) * 100.0).clamp(0.0, 100.0)
+                as f32
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InstanceSnapshot {
+    pub record: RunningRecord,
+    pub status: InstanceStatus,
+    pub reattached: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ServerEvent {
+    Snapshot(InstanceSnapshot),
+    Slots { port: u16, telemetry: SlotTelemetry },
+    LogLines { port: u16, lines: Vec<String> },
+    Removed { port: u16, reason: String },
+    Error(String),
+}
+
+struct ManagedHandle {
+    record: RunningRecord,
+    cancel: CancellationToken,
+    child: Option<std::process::Child>,
+}
+
+/// Normalize wildcard bind addresses (`0.0.0.0`, `::`, empty) to `127.0.0.1` for local probes/URLs.
+pub fn local_connect_host(host: &str) -> &str {
+    let h = host.trim();
+    if h.is_empty() || h == "0.0.0.0" || h == "::" || h == "[::]" {
+        "127.0.0.1"
+    } else {
+        h
+    }
+}
+
+pub struct InstanceManager {
+    instances: BTreeMap<u16, ManagedHandle>,
+    evt_tx: mpsc::Sender<ServerEvent>,
+    exit_tx: mpsc::UnboundedSender<(u16, String)>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    http: reqwest::Client,
+}
+
+impl InstanceManager {
+    pub fn new(
+        evt_tx: mpsc::Sender<ServerEvent>,
+        exit_tx: mpsc::UnboundedSender<(u16, String)>,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap_or_default();
+        Self {
+            instances: BTreeMap::new(),
+            evt_tx,
+            exit_tx,
+            repaint: Arc::new(repaint),
+            http,
+        }
+    }
+
+    pub fn emit_error(&self, msg: String) {
+        self.emit(ServerEvent::Error(msg));
+    }
+
+    fn persist_registry(&self) {
+        let records: Vec<RunningRecord> =
+            self.instances.values().map(|h| h.record.clone()).collect();
+        let _ = store::save_running_records(&records);
+    }
+
+    fn emit(&self, ev: ServerEvent) {
+        let _ = self.evt_tx.try_send(ev);
+        (self.repaint)();
+    }
+
+    /// Prune a dead process discovered by a background monitor so its port is immediately unlocked.
+    pub fn handle_process_exit(&mut self, port: u16, reason: String) {
+        if let Some(handle) = self.instances.remove(&port) {
+            handle.cancel.cancel();
+            self.persist_registry();
+            self.emit(ServerEvent::Removed { port, reason });
+        }
+    }
+
+    /// Re-attach to detached `llama-server.exe` instances from `running.json` on startup.
+    /// Verifies both PID liveness and executable name to avoid Windows PID reuse hazards.
+    pub async fn reattach_detached(&mut self) {
+        let records = store::load_running_records();
+        let mut alive_any = false;
+        for rec in records {
+            if !is_llama_server_pid(rec.pid) {
+                continue;
+            }
+            let healthy = probe_health(&self.http, &rec.host, rec.port).await;
+            let status = if healthy {
+                InstanceStatus::Running
+            } else {
+                InstanceStatus::Starting
+            };
+            let cancel = CancellationToken::new();
+            self.spawn_monitors(&rec, cancel.clone(), true);
+            self.instances.insert(
+                rec.port,
+                ManagedHandle {
+                    record: rec.clone(),
+                    cancel,
+                    child: None,
+                },
+            );
+            self.emit(ServerEvent::Snapshot(InstanceSnapshot {
+                record: rec,
+                status,
+                reattached: true,
+            }));
+            alive_any = true;
+        }
+        self.persist_registry();
+        if alive_any {
+            (self.repaint)();
+        }
+    }
+
+    pub async fn launch(
+        &mut self,
+        llama_exe: &Path,
+        model: &ModelEntry,
+        profile: &LaunchProfile,
+        mode: LaunchMode,
+        webui_config_path: Option<&Path>,
+        mcp_config_path: Option<&Path>,
+    ) -> Result<(), String> {
+        let port = profile.params.port;
+        // Double-check if an existing tracked instance already died before rejecting the port
+        if let Some(existing) = self.instances.get(&port) {
+            if is_llama_server_pid(existing.record.pid) {
+                return Err(format!(
+                    "Port {port} is already in use by another managed instance."
+                ));
+            }
+            self.handle_process_exit(port, "Previous process exited".to_string());
+        }
+        if !llama_exe.exists() {
+            return Err(format!(
+                "llama-server.exe not found at {}",
+                llama_exe.display()
+            ));
+        }
+        if !model.gguf_path.exists() {
+            return Err(format!(
+                "GGUF model not found at {}",
+                model.gguf_path.display()
+            ));
+        }
+
+        let log_path = store::logs_dir().join(format!("port-{port}.log"));
+        let log_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .map_err(|e| format!("Failed to create log file {}: {e}", log_path.display()))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|e| format!("Failed to clone log file handle: {e}"))?;
+
+        let mut args = profile.params.to_cli_args(&model.gguf_path);
+        if let Some(wcfg) = webui_config_path {
+            let already_set = args.iter().any(|a| {
+                a == "--webui-config"
+                    || a == "--ui-config"
+                    || a == "--webui-config-file"
+                    || a == "--ui-config-file"
+            });
+            if !already_set {
+                args.push("--webui-config-file".to_string());
+                args.push(wcfg.to_string_lossy().to_string());
+            }
+        }
+        if let Some(mcfg) = mcp_config_path {
+            let already_mcp = args
+                .iter()
+                .any(|a| a == "--mcp-servers-config" || a == "--mcp-servers-json");
+            if !already_mcp {
+                args.push("--mcp-servers-config".to_string());
+                args.push(mcfg.to_string_lossy().to_string());
+            }
+        }
+        let mut cmd = std::process::Command::new(llama_exe);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+
+        if let Some(dir) = llama_exe.parent() {
+            cmd.current_dir(dir);
+            apply_shared_lib_env_std(&mut cmd, dir);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let flags = match mode {
+                LaunchMode::Detached => {
+                    DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+                }
+                LaunchMode::Managed => CREATE_NO_WINDOW,
+            };
+            cmd.creation_flags(flags);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            if mode == LaunchMode::Detached {
+                cmd.process_group(0);
+            }
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn llama-server: {e}"))?;
+        let pid = child.id();
+
+        let alias = if profile.params.alias.trim().is_empty() {
+            model.name.clone()
+        } else {
+            profile.params.alias.clone()
+        };
+
+        let record = RunningRecord {
+            pid,
+            port,
+            host: profile.params.host.clone(),
+            model_id: model.id.clone(),
+            model_name: model.name.clone(),
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            alias,
+            mode,
+            log_path,
+            started_at: Utc::now().format("%H:%M:%S").to_string(),
+        };
+
+        let cancel = CancellationToken::new();
+        self.spawn_monitors(&record, cancel.clone(), false);
+
+        // For Detached mode, drop Child handle so OS owns it independently; track via PID.
+        let owned_child = match mode {
+            LaunchMode::Detached => None,
+            LaunchMode::Managed => Some(child),
+        };
+
+        self.instances.insert(
+            port,
+            ManagedHandle {
+                record: record.clone(),
+                cancel,
+                child: owned_child,
+            },
+        );
+        self.persist_registry();
+        self.emit(ServerEvent::Snapshot(InstanceSnapshot {
+            record,
+            status: InstanceStatus::Starting,
+            reattached: false,
+        }));
+        Ok(())
+    }
+
+    pub fn stop(&mut self, port: u16) -> Result<(), String> {
+        let Some(mut handle) = self.instances.remove(&port) else {
+            return Ok(());
+        };
+        handle.cancel.cancel();
+        if let Some(ref mut child) = handle.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        } else if is_llama_server_pid(handle.record.pid) {
+            terminate_pid(handle.record.pid);
+        }
+        self.persist_registry();
+        self.emit(ServerEvent::Removed {
+            port,
+            reason: "Stopped by user".to_string(),
+        });
+        Ok(())
+    }
+
+    pub fn stop_all(&mut self) {
+        let ports: Vec<u16> = self.instances.keys().copied().collect();
+        for p in ports {
+            let _ = self.stop(p);
+        }
+    }
+
+    /// On GUI exit: stop only Managed instances; leave Detached servers running!
+    pub fn shutdown_managed_only(&mut self) {
+        let managed_ports: Vec<u16> = self
+            .instances
+            .iter()
+            .filter(|(_, h)| h.record.mode == LaunchMode::Managed)
+            .map(|(p, _)| *p)
+            .collect();
+        for p in managed_ports {
+            let _ = self.stop(p);
+        }
+        // Cancel monitor tasks for detached instances without killing their processes
+        for h in self.instances.values() {
+            h.cancel.cancel();
+        }
+        self.persist_registry();
+    }
+
+    fn spawn_monitors(&self, record: &RunningRecord, cancel: CancellationToken, reattached: bool) {
+        // 1. File-backed async log tailer
+        let log_path = record.log_path.clone();
+        let port = record.port;
+        let tx_log = self.evt_tx.clone();
+        let cancel_log = cancel.clone();
+        let rep_log = self.repaint.clone();
+        tokio::spawn(async move {
+            tail_log_file(log_path, port, reattached, tx_log, cancel_log, rep_log).await;
+        });
+
+        // 2. Health, liveness, and /slots telemetry poller
+        let rec_clone = record.clone();
+        let http = self.http.clone();
+        let tx_health = self.evt_tx.clone();
+        let exit_tx = self.exit_tx.clone();
+        let cancel_health = cancel;
+        let rep_health = self.repaint.clone();
+        tokio::spawn(async move {
+            let mut last_status = InstanceStatus::Starting;
+            let mut last_slots: Option<SlotTelemetry> = None;
+            let mut interval = tokio::time::interval(Duration::from_millis(1200));
+            let mut tick_count: u64 = 0;
+            loop {
+                tokio::select! {
+                    _ = cancel_health.cancelled() => break,
+                    _ = interval.tick() => {
+                        tick_count += 1;
+                        if !is_llama_server_pid(rec_clone.pid) {
+                            let _ = exit_tx.send((rec_clone.port, "Process exited".to_string()));
+                            break;
+                        }
+                        let healthy = probe_health(&http, &rec_clone.host, rec_clone.port).await;
+                        let next = if healthy {
+                            InstanceStatus::Running
+                        } else {
+                            InstanceStatus::Starting
+                        };
+                        if next != last_status {
+                            last_status = next;
+                            let _ = tx_health.try_send(ServerEvent::Snapshot(InstanceSnapshot {
+                                record: rec_clone.clone(),
+                                status: next,
+                                reattached,
+                            }));
+                            rep_health();
+                        }
+                        // Poll /slots every ~2.4s while running
+                        if healthy && tick_count % 2 == 0 {
+                            if let Some(tel) = probe_slots(&http, &rec_clone.host, rec_clone.port).await {
+                                if last_slots.as_ref() != Some(&tel) {
+                                    last_slots = Some(tel.clone());
+                                    let _ = tx_health.try_send(ServerEvent::Slots {
+                                        port: rec_clone.port,
+                                        telemetry: tel,
+                                    });
+                                    rep_health();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn tail_log_file(
+    path: PathBuf,
+    port: u16,
+    seek_tail: bool,
+    tx: mpsc::Sender<ServerEvent>,
+    cancel: CancellationToken,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    const MAX_READ_BYTES: u64 = 64 * 1024;
+    const MAX_LAG_BYTES: u64 = 256 * 1024;
+    const MAX_REMAINDER_BYTES: usize = 16 * 1024;
+
+    let mut offset: u64 = 0;
+    if seek_tail {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            offset = meta.len().saturating_sub(32 * 1024);
+        }
+    }
+    let mut remainder = String::new();
+    let mut interval = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = interval.tick() => {
+                if let Ok(mut file) = std::fs::File::open(&path) {
+                    if let Ok(meta) = file.metadata() {
+                        let len = meta.len();
+                        if len < offset {
+                            offset = 0;
+                            remainder.clear();
+                        } else if len.saturating_sub(offset) > MAX_LAG_BYTES {
+                            // Jump near tail if we fell far behind (e.g. system sleep)
+                            offset = len.saturating_sub(MAX_READ_BYTES);
+                            remainder.clear();
+                        }
+                        if len > offset && file.seek(SeekFrom::Start(offset)).is_ok() {
+                            let mut buf = Vec::new();
+                            if let Ok(n) = file.take(MAX_READ_BYTES).read_to_end(&mut buf) {
+                                if n > 0 {
+                                    offset += n as u64;
+                                    let chunk = String::from_utf8_lossy(&buf);
+                                    remainder.push_str(&chunk);
+                                    let mut lines = Vec::new();
+                                    while let Some(pos) = remainder.find('\n') {
+                                        let line = remainder[..pos].trim_end_matches('\r').to_string();
+                                        remainder.drain(..=pos);
+                                        if !line.is_empty() {
+                                            lines.push(line);
+                                        }
+                                    }
+                                    if remainder.len() > MAX_REMAINDER_BYTES {
+                                        remainder.clear();
+                                    }
+                                    if remainder.capacity() > 32 * 1024 {
+                                        remainder.shrink_to(4096);
+                                    }
+                                    if !lines.is_empty() {
+                                        // Non-blocking try_send prevents unbounded growth while minimized
+                                        let _ = tx.try_send(ServerEvent::LogLines { port, lines });
+                                        repaint();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub async fn probe_health(http: &reqwest::Client, host: &str, port: u16) -> bool {
+    let connect_host = local_connect_host(host);
+    let url = format!("http://{connect_host}:{port}/health");
+    let Ok(resp) = http.get(url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "ok"))
+        .unwrap_or(false)
+}
+
+pub async fn probe_slots(http: &reqwest::Client, host: &str, port: u16) -> Option<SlotTelemetry> {
+    let connect_host = local_connect_host(host);
+    let url = format!("http://{connect_host}:{port}/slots");
+    let resp = http.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<serde_json::Value>().await.ok()?;
+    let arr = val.as_array()?;
+    let total_slots = arr.len();
+    let mut busy_slots = 0usize;
+    let mut kv_used_tokens = 0u64;
+    let mut kv_total_tokens = 0u64;
+    for slot in arr {
+        if slot.get("is_processing").and_then(|v| v.as_bool()).unwrap_or(false) {
+            busy_slots += 1;
+        }
+        kv_total_tokens += slot.get("n_ctx").and_then(|v| v.as_u64()).unwrap_or(0);
+        // llama.cpp slots expose cached/past token counts differently across builds
+        let past = slot
+            .get("n_past")
+            .or_else(|| slot.get("next_token").and_then(|nt| nt.get("n_decoded")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        kv_used_tokens += past;
+    }
+    Some(SlotTelemetry {
+        total_slots,
+        busy_slots,
+        kv_used_tokens,
+        kv_total_tokens,
+    })
+}
+
+pub fn push_bounded_logs(buf: &mut VecDeque<String>, incoming: Vec<String>) {
+    for line in incoming {
+        if buf.len() >= MAX_LOG_LINES {
+            buf.pop_front();
+        }
+        buf.push_back(line);
+    }
+}
+
+fn apply_shared_lib_env_std(cmd: &mut std::process::Command, dir: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        let val = if existing.is_empty() {
+            dir.to_string_lossy().to_string()
+        } else {
+            format!("{}:{existing}", dir.display())
+        };
+        cmd.env("LD_LIBRARY_PATH", val);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let existing = std::env::var("DYLD_LIBRARY_PATH").unwrap_or_default();
+        let val = if existing.is_empty() {
+            dir.to_string_lossy().to_string()
+        } else {
+            format!("{}:{existing}", dir.display())
+        };
+        cmd.env("DYLD_LIBRARY_PATH", val);
+    }
+    #[cfg(windows)]
+    let _ = (cmd, dir);
+}
+
+/// Check that `pid` is alive AND its executable image is `llama-server(.exe)` to prevent PID reuse bugs.
+#[cfg(windows)]
+pub fn is_llama_server_pid(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        if ok == 0 || code != STILL_ACTIVE as u32 {
+            CloseHandle(handle);
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let name_ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if name_ok == 0 || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        path.ends_with("llama-server.exe") || path.ends_with("llama-server")
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_llama_server_pid(pid: u32) -> bool {
+    if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let s = String::from_utf8_lossy(&cmdline).to_ascii_lowercase();
+        if s.contains("llama-server") {
+            return true;
+        }
+    }
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        return comm.trim().to_ascii_lowercase().contains("llama-server");
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_llama_server_pid(pid: u32) -> bool {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase()
+        .contains("llama-server")
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn is_llama_server_pid(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn terminate_pid(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn terminate_pid(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn terminate_pid(_pid: u32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_wildcard_hosts_to_loopback() {
+        assert_eq!(local_connect_host("0.0.0.0"), "127.0.0.1");
+        assert_eq!(local_connect_host("::"), "127.0.0.1");
+        assert_eq!(local_connect_host(""), "127.0.0.1");
+        assert_eq!(local_connect_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(local_connect_host("192.168.1.50"), "192.168.1.50");
+    }
+}

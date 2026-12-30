@@ -1,0 +1,839 @@
+use crate::gguf;
+use crate::model::{FlashAttn, KvCacheType, LaunchMode, ReasoningFormat, SpecType, SplitMode};
+use crate::opencode;
+use crate::ui::dock::ToolWindowId;
+use crate::ui::{theme, AppCommand, LlamaLauncherApp};
+use eframe::egui;
+use std::fs;
+use std::path::PathBuf;
+
+pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
+    let Some(model_idx) = app.selected_model_index() else {
+        ui.centered_and_justified(|ui| {
+            ui.label("Select or add a GGUF model from the sidebar to configure launch profiles.");
+        });
+        return;
+    };
+
+    let llama_exe = app.config.llama_server_path.clone();
+    let opencode_path = app.config.opencode_config_path.clone();
+    let default_mode = app.config.default_launch_mode;
+
+    let (model_clone, profile_clone) = {
+        let m = &app.config.models[model_idx];
+        let Some(p) = m.active_profile() else {
+            ui.label("No profile selected.");
+            return;
+        };
+        (m.clone(), p.clone())
+    };
+
+    let port = profile_clone.params.port;
+    let port_in_use = app.instances.contains_key(&port);
+    let this_profile_running = app
+        .instances
+        .get(&port)
+        .is_some_and(|i| i.snapshot.record.profile_id == profile_clone.id);
+
+    // Top Action Bar inside a crisp Liquid Glass Hero Card
+    theme::glass_card().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if this_profile_running {
+                if ui
+                    .button(
+                        egui::RichText::new(format!("Stop :{port}"))
+                            .color(theme::ACCENT_RED)
+                            .strong(),
+                    )
+                    .clicked()
+                {
+                    app.send_cmd(AppCommand::Stop { port });
+                }
+                if ui.button("Open Output").clicked() {
+                    app.selected_console_port = Some(port);
+                    app.dock.focus_or_open(ToolWindowId::OutputConsole);
+                }
+            } else {
+                let launch_lbl = match default_mode {
+                    LaunchMode::Detached => format!("Launch Detached (:{port})"),
+                    LaunchMode::Managed => format!("Launch Managed (:{port})"),
+                };
+                let btn = egui::Button::new(
+                    egui::RichText::new(launch_lbl)
+                        .color(theme::ACCENT_GREEN)
+                        .strong(),
+                );
+                if ui.add_enabled(!port_in_use, btn).clicked() {
+                    app.save_config_quiet();
+                    let (webui_config_path, mcp_config_path) =
+                        app.sync_active_skills_on_launch(port);
+                    app.send_cmd(AppCommand::Launch {
+                        llama_exe: llama_exe.clone(),
+                        model: model_clone.clone(),
+                        profile: profile_clone.clone(),
+                        mode: default_mode,
+                        webui_config_path,
+                        mcp_config_path,
+                    });
+                    app.selected_console_port = Some(port);
+                    app.dock.focus_or_open(ToolWindowId::OutputConsole);
+                }
+                if port_in_use {
+                    ui.colored_label(
+                        theme::ACCENT_AMBER,
+                        format!("Port {port} busy — pick another port for parallel run"),
+                    );
+                }
+            }
+
+            ui.separator();
+
+            let save_text = if app.dirty {
+                egui::RichText::new("Save *").color(theme::ACCENT_AMBER).strong()
+            } else {
+                egui::RichText::new("Save")
+            };
+            if ui.button(save_text).clicked() {
+                app.save_config_quiet();
+                app.set_toast("Saved profile");
+            }
+
+            let alias = opencode::effective_alias(&model_clone, &profile_clone);
+            let is_registered = app.opencode_registered.contains(&alias);
+            if is_registered {
+                theme::status_dot(ui, theme::ACCENT_GREEN);
+                ui.colored_label(theme::ACCENT_GREEN, "OpenCode");
+                if ui
+                    .button("Update OC")
+                    .on_hover_text("Update context/output/port/reasoning in opencode.json")
+                    .clicked()
+                {
+                    app.save_config_quiet();
+                    match opencode::register_profile_to_opencode(
+                        &opencode_path,
+                        &model_clone,
+                        &profile_clone,
+                    ) {
+                        Ok(msg) => {
+                            app.refresh_opencode_registered();
+                            app.set_toast(msg);
+                        }
+                        Err(e) => app.set_toast(format!("OpenCode update failed: {e}")),
+                    }
+                }
+                if ui
+                    .button(egui::RichText::new("Unregister").color(theme::ACCENT_RED))
+                    .on_hover_text(format!("Remove {alias} from opencode.json"))
+                    .clicked()
+                {
+                    match opencode::unregister_model_from_opencode(&opencode_path, &alias) {
+                        Ok(msg) => {
+                            app.refresh_opencode_registered();
+                            app.set_toast(msg);
+                        }
+                        Err(e) => app.set_toast(format!("Unregister failed: {e}")),
+                    }
+                }
+            } else if ui
+                .button("+ Register OpenCode")
+                .on_hover_text(format!("Add {alias} to opencode.json"))
+                .clicked()
+            {
+                app.save_config_quiet();
+                match opencode::register_profile_to_opencode(
+                    &opencode_path,
+                    &model_clone,
+                    &profile_clone,
+                ) {
+                    Ok(msg) => {
+                        app.refresh_opencode_registered();
+                        app.set_toast(msg);
+                    }
+                    Err(e) => app.set_toast(format!("Register failed: {e}")),
+                }
+            }
+            let export_lbl = if cfg!(windows) {
+                "Export .bat"
+            } else {
+                "Export .sh"
+            };
+            if ui.button(export_lbl).clicked() {
+                let ext = if cfg!(windows) { "bat" } else { "sh" };
+                let default_name = format!("start-{}.{ext}", profile_clone.params.alias);
+                let mut dlg = rfd::FileDialog::new().set_file_name(&default_name);
+                dlg = if cfg!(windows) {
+                    dlg.add_filter("Windows Batch", &["bat"])
+                } else {
+                    dlg.add_filter("Shell Script", &["sh"])
+                };
+                if let Some(path) = dlg.save_file() {
+                    let title = format!("{} ({})", model_clone.name, profile_clone.name);
+                    let script = if cfg!(windows) {
+                        profile_clone
+                            .params
+                            .to_bat_script(&llama_exe, &model_clone.gguf_path, &title)
+                    } else {
+                        profile_clone
+                            .params
+                            .to_shell_script(&llama_exe, &model_clone.gguf_path, &title)
+                    };
+                    match fs::write(&path, script) {
+                        Ok(_) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                if let Ok(m) = fs::metadata(&path) {
+                                    let mut perms = m.permissions();
+                                    perms.set_mode(0o755);
+                                    let _ = fs::set_permissions(&path, perms);
+                                }
+                            }
+                            app.set_toast(format!("Exported {}", path.display()));
+                        }
+                        Err(e) => app.set_toast(format!("Export failed: {e}")),
+                    }
+                }
+            }
+            if ui.button("Copy CLI").clicked() {
+                let cmd = profile_clone
+                    .params
+                    .format_command_preview(&llama_exe, &model_clone.gguf_path);
+                ui.ctx().copy_text(cmd);
+                app.set_toast("Copied CLI command to clipboard");
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Cached GGUF metadata inspection + live hardware snapshots for Auto-Configure
+    let gguf_meta = app.get_gguf_metadata(&model_clone.gguf_path).clone();
+    let gpus_snap = app.gpus.clone();
+    let devices_snap = app.devices.clone().unwrap_or_default();
+    let ram_snap = app.ram.clone();
+    let model_size_bytes = model_clone.size_bytes;
+    let mut auto_toast: Option<String> = None;
+
+    // Form Body
+    let mut changed = false;
+    let model = &mut app.config.models[model_idx];
+    let gguf_path = model.gguf_path.clone();
+    let Some(profile) = model.active_profile_mut() else {
+        return;
+    };
+
+    // GGUF Metadata Badge + 1-click Auto-Configure bar
+    if let Ok(ref meta) = gguf_meta {
+        theme::glass_banner_info().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(130, 210, 255),
+                        format!("GGUF: {}", meta.summary_badge()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new("Auto-Configure")
+                                    .color(theme::ACCENT_AMBER)
+                                    .strong(),
+                            )
+                            .on_hover_text(
+                                "Auto-tune -ngl, -ncmoe, -c, KV quant, MTP & -fit on for your GPU VRAM + System RAM",
+                            )
+                            .clicked()
+                        {
+                            let msg = gguf::auto_configure_params(
+                                meta,
+                                model_size_bytes,
+                                &gpus_snap,
+                                &devices_snap,
+                                ram_snap.as_ref(),
+                                &mut profile.params,
+                            );
+                            changed = true;
+                            auto_toast = Some(msg);
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    let warnings = profile.params.validation_warnings();
+    if !warnings.is_empty() {
+        theme::glass_banner_warn().show(ui, |ui| {
+                for w in &warnings {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(theme::ACCENT_AMBER, format!("Warning: {w}"));
+                        if w.contains("Flash Attention") && ui.small_button("Enable -fa on").clicked()
+                        {
+                            profile.params.flash_attn = FlashAttn::On;
+                            changed = true;
+                        }
+                    });
+                }
+            });
+        ui.add_space(4.0);
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("editor_scroll")
+        .show(ui, |ui| {
+            // Profile Identity
+            egui::Grid::new("profile_meta_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    let field_w = (ui.available_width() - 100.0).clamp(180.0, 360.0);
+                    ui.label("Profile Name:");
+                    changed |= ui
+                        .add_sized([field_w, 22.0], egui::TextEdit::singleline(&mut profile.name))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Model File:");
+                    ui.weak(gguf_path.to_string_lossy().to_string());
+                    ui.end_row();
+
+                    ui.label("Notes:");
+                    changed |= ui
+                        .add_sized([field_w, 22.0], egui::TextEdit::singleline(&mut profile.notes))
+                        .changed();
+                    ui.end_row();
+                });
+
+            if let Some(b) = &profile.last_bench {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 210, 255),
+                    format!(
+                        "Last Benchmark ({}): TG {:.1} t/s | PP {:.0} t/s | TTFT {:.0} ms | VRAM {} MiB ({} free) | MTP {:.1}%",
+                        b.timestamp, b.tg_tps, b.pp_tps, b.ttft_ms, b.vram_used_mib, b.vram_free_mib, b.draft_acc_pct
+                    ),
+                );
+            }
+
+            ui.add_space(8.0);
+            let p = &mut profile.params;
+
+            // Section 1: Server & Reasoning
+            egui::CollapsingHeader::new(egui::RichText::new("Server & Reasoning").strong())
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::Grid::new("srv_grid")
+                        .num_columns(4)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Alias (--alias):");
+                            changed |= ui
+                                .add_sized([220.0, 22.0], egui::TextEdit::singleline(&mut p.alias))
+                                .changed();
+                            ui.label("Host:");
+                            changed |= ui
+                                .add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut p.host))
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("Port (--port):");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut p.port).range(1024..=65535))
+                                .changed();
+                            ui.label("Parallel Slots (-np):");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut p.parallel_slots).range(1..=16))
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("Reasoning Format:");
+                            egui::ComboBox::from_id_salt("reasoning_fmt")
+                                .selected_text(p.reasoning_format.as_str())
+                                .show_ui(ui, |ui| {
+                                    for fmt in ReasoningFormat::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut p.reasoning_format,
+                                                fmt,
+                                                fmt.as_str(),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            ui.label("Tool Calling (--jinja):");
+                            changed |= ui.checkbox(&mut p.jinja, "Enabled").changed();
+                            ui.end_row();
+
+                            ui.label("Reasoning Budget:");
+                            let mut has_budget = p.reasoning_budget.is_some();
+                            if ui.checkbox(&mut has_budget, "Cap thinking tokens").changed() {
+                                p.reasoning_budget = if has_budget { Some(512) } else { None };
+                                changed = true;
+                            }
+                            if let Some(ref mut b) = p.reasoning_budget {
+                                ui.label("Max Think Tokens:");
+                                changed |= ui
+                                    .add(egui::DragValue::new(b).range(0..=16384).speed(32))
+                                    .changed();
+                            } else {
+                                ui.label("OpenCode Output:");
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut p.opencode_output_limit)
+                                            .range(1024..=65536)
+                                            .speed(1024),
+                                    )
+                                    .changed();
+                            }
+                            ui.end_row();
+
+                            if p.reasoning_budget.is_some() {
+                                ui.label("OpenCode Output:");
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut p.opencode_output_limit)
+                                            .range(1024..=65536)
+                                            .speed(1024),
+                                    )
+                                    .changed();
+                                ui.end_row();
+                            }
+                        });
+                });
+
+            ui.add_space(6.0);
+
+            // Section 2: Hardware, Context & KV Cache
+            egui::CollapsingHeader::new(
+                egui::RichText::new("Hardware, Context & KV Cache").strong(),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("hw_grid")
+                    .num_columns(4)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("GPU Layers (-ngl):");
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut p.gpu_layers).range(0..=999))
+                            .changed();
+                        ui.label("Flash Attention (-fa):");
+                        egui::ComboBox::from_id_salt("fa_combo")
+                            .selected_text(p.flash_attn.as_str())
+                            .show_ui(ui, |ui| {
+                                for v in FlashAttn::ALL {
+                                    if ui
+                                        .selectable_value(&mut p.flash_attn, v, v.as_str())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Context Length (-c):");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut p.context_size)
+                                        .range(2048..=262144)
+                                        .speed(1024),
+                                )
+                                .changed();
+                            for (lbl, val) in [
+                                ("16K", 16384),
+                                ("32K", 32768),
+                                ("48K", 49152),
+                                ("64K", 65536),
+                            ] {
+                                if ui.small_button(lbl).clicked() {
+                                    p.context_size = val;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.label("Cache Reuse:");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut p.cache_reuse)
+                                    .range(0..=8192)
+                                    .speed(64),
+                            )
+                            .on_hover_text("--cache-reuse N (0 = off; 256 recommended for OpenCode)")
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("K Cache (-ctk):");
+                        egui::ComboBox::from_id_salt("ctk_combo")
+                            .selected_text(p.cache_type_k.as_str())
+                            .show_ui(ui, |ui| {
+                                for v in KvCacheType::ALL {
+                                    if ui
+                                        .selectable_value(&mut p.cache_type_k, v, v.as_str())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.label("V Cache (-ctv):");
+                        egui::ComboBox::from_id_salt("ctv_combo")
+                            .selected_text(p.cache_type_v.as_str())
+                            .show_ui(ui, |ui| {
+                                for v in KvCacheType::ALL {
+                                    if ui
+                                        .selectable_value(&mut p.cache_type_v, v, v.as_str())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Batch (-b):");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut p.batch_size)
+                                    .range(128..=8192)
+                                    .speed(128),
+                            )
+                            .changed();
+                        ui.label("uBatch (-ub):");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut p.ubatch_size)
+                                    .range(128..=4096)
+                                    .speed(128),
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Memory Flags:");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .checkbox(&mut p.fit_mode, "-fit on")
+                                .on_hover_text("Auto-fit context & offload to device VRAM")
+                                .changed();
+                            changed |= ui.checkbox(&mut p.no_mmap, "--no-mmap").changed();
+                            changed |= ui.checkbox(&mut p.mlock, "--mlock").changed();
+                        });
+                        ui.label("CPU Threads (-t / -tb):");
+                        ui.horizontal(|ui| {
+                            let mut t_val = p.threads.unwrap_or(0);
+                            if ui
+                                .add(egui::DragValue::new(&mut t_val).range(0..=256))
+                                .on_hover_text("0 = auto")
+                                .changed()
+                            {
+                                p.threads = if t_val > 0 { Some(t_val) } else { None };
+                                changed = true;
+                            }
+                            ui.weak("/");
+                            let mut tb_val = p.threads_batch.unwrap_or(0);
+                            if ui
+                                .add(egui::DragValue::new(&mut tb_val).range(0..=256))
+                                .on_hover_text("Batch threads (0 = same as -t)")
+                                .changed()
+                            {
+                                p.threads_batch = if tb_val > 0 { Some(tb_val) } else { None };
+                                changed = true;
+                            }
+                        });
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(6.0);
+
+            // Section 3: MoE Offload, Multi-GPU & Multimodal
+            egui::CollapsingHeader::new(
+                egui::RichText::new("MoE Offload, Multi-GPU & Multimodal").strong(),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("adv_hw_grid")
+                    .num_columns(4)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("MoE CPU Layers (-ncmoe):");
+                        let mut ncmoe = p.n_cpu_moe.unwrap_or(0);
+                        if ui
+                            .add(egui::DragValue::new(&mut ncmoe).range(0..=256))
+                            .on_hover_text("Keep first N MoE expert layers in CPU RAM (0 = disabled)")
+                            .changed()
+                        {
+                            p.n_cpu_moe = if ncmoe > 0 { Some(ncmoe) } else { None };
+                            changed = true;
+                        }
+                        ui.label("Override Tensor (-ot):");
+                        changed |= ui
+                            .add_sized(
+                                [200.0, 22.0],
+                                egui::TextEdit::singleline(&mut p.override_tensor)
+                                    .hint_text(".ffn_.*_exps.=CPU"),
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Devices (-dev):");
+                        changed |= ui
+                            .add_sized(
+                                [160.0, 22.0],
+                                egui::TextEdit::singleline(&mut p.devices)
+                                    .hint_text("e.g. CUDA0,CUDA1"),
+                            )
+                            .changed();
+                        ui.label("Split Mode (-sm):");
+                        let cur_sm = p
+                            .split_mode
+                            .map(|s| s.as_str())
+                            .unwrap_or("default");
+                        egui::ComboBox::from_id_salt("sm_combo")
+                            .selected_text(cur_sm)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(&mut p.split_mode, None, "default")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                for sm in SplitMode::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut p.split_mode,
+                                            Some(sm),
+                                            sm.as_str(),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Tensor Split (-ts):");
+                        changed |= ui
+                            .add_sized(
+                                [160.0, 22.0],
+                                egui::TextEdit::singleline(&mut p.tensor_split)
+                                    .hint_text("e.g. 1,1"),
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("MMProj (-mm):");
+                        let mut mm_str = p
+                            .mmproj_path
+                            .as_ref()
+                            .map(|m| m.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        if ui
+                            .add_sized(
+                                [260.0, 22.0],
+                                egui::TextEdit::singleline(&mut mm_str)
+                                    .hint_text("Optional vision projector .gguf"),
+                            )
+                            .changed()
+                        {
+                            p.mmproj_path = if mm_str.trim().is_empty() {
+                                None
+                            } else {
+                                Some(PathBuf::from(mm_str.trim()))
+                            };
+                            changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Browse").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("GGUF", &["gguf"])
+                                    .pick_file()
+                                {
+                                    p.mmproj_path = Some(path);
+                                    changed = true;
+                                }
+                            }
+                            if p.mmproj_path.is_some() && ui.small_button("Clear").clicked() {
+                                p.mmproj_path = None;
+                                changed = true;
+                            }
+                        });
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(6.0);
+
+            // Section 4: Speculative Decoding
+            egui::CollapsingHeader::new(
+                egui::RichText::new("Speculative Decoding (MTP / Draft / N-gram)").strong(),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("spec_grid")
+                    .num_columns(4)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Spec Type:");
+                        egui::ComboBox::from_id_salt("spec_combo")
+                            .selected_text(p.spec_type.as_str())
+                            .show_ui(ui, |ui| {
+                                for v in SpecType::ALL {
+                                    if ui
+                                        .selectable_value(&mut p.spec_type, v, v.as_str())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.label("Draft n-max:");
+                        changed |= ui
+                            .add_enabled(
+                                p.spec_type.uses_draft_n_max(),
+                                egui::Slider::new(&mut p.spec_draft_n_max, 1..=12),
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        if p.spec_type.uses_external_draft() {
+                            ui.label("Draft Model (-md):");
+                            let mut dm_str = p
+                                .draft_model_path
+                                .as_ref()
+                                .map(|m| m.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            if ui
+                                .add_sized(
+                                    [240.0, 22.0],
+                                    egui::TextEdit::singleline(&mut dm_str)
+                                        .hint_text("Draft .gguf file"),
+                                )
+                                .changed()
+                            {
+                                p.draft_model_path = if dm_str.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(PathBuf::from(dm_str.trim()))
+                                };
+                                changed = true;
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Browse").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("GGUF", &["gguf"])
+                                        .pick_file()
+                                    {
+                                        p.draft_model_path = Some(path);
+                                        changed = true;
+                                    }
+                                }
+                                if p.draft_model_path.is_some()
+                                    && ui.small_button("Clear").clicked()
+                                {
+                                    p.draft_model_path = None;
+                                    changed = true;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("-ngld:");
+                                let mut ngld = p.draft_gpu_layers.unwrap_or(99);
+                                if ui
+                                    .add(egui::DragValue::new(&mut ngld).range(0..=999))
+                                    .changed()
+                                {
+                                    p.draft_gpu_layers = Some(ngld);
+                                    changed = true;
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+            });
+
+            ui.add_space(6.0);
+
+            // Section 5: Sampling Defaults
+            egui::CollapsingHeader::new(egui::RichText::new("Sampling Defaults").strong())
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::Grid::new("samp_grid")
+                        .num_columns(4)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Temperature:");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.temp, 0.0..=2.0).fixed_decimals(2))
+                                .changed();
+                            ui.label("Top-P:");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.top_p, 0.05..=1.0).fixed_decimals(2))
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("Top-K:");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut p.top_k).range(0..=200))
+                                .changed();
+                            ui.label("Min-P:");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.min_p, 0.0..=0.5).fixed_decimals(2))
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("Repeat Penalty:");
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.repeat_penalty, 0.9..=1.5)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+                            ui.label("Presence Penalty:");
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.presence_penalty, 0.0..=1.5)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+                            ui.end_row();
+                        });
+                });
+
+            ui.add_space(6.0);
+
+            // Section 6: Extra Args & CLI Preview
+            ui.horizontal(|ui| {
+                ui.label("Extra CLI Args:");
+                changed |= ui
+                    .add_sized(
+                        [ui.available_width().max(200.0), 22.0],
+                        egui::TextEdit::singleline(&mut p.extra_args)
+                            .hint_text("e.g. --metrics --no-context-shift"),
+                    )
+                    .changed();
+            });
+
+            ui.add_space(6.0);
+            let preview = p.format_command_preview(&llama_exe, &gguf_path);
+            ui.label(egui::RichText::new("Command Preview:").weak());
+            theme::glass_console_frame().show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut preview.clone())
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(3)
+                        .interactive(false),
+                );
+            });
+        });
+
+    if changed {
+        app.dirty = true;
+    }
+    if let Some(msg) = auto_toast {
+        app.set_toast(msg);
+    }
+}

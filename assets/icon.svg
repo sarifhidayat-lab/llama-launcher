@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <!-- Matte Visual Studio 2026 Fluent Dark squircle tile -->
+    <linearGradient id="tileBg" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#282A30"/>
+      <stop offset="55%" stop-color="#1C1D22"/>
+      <stop offset="100%" stop-color="#141519"/>
+    </linearGradient>
+
+    <!-- Subtle top-lit metallic specular rim -->
+    <linearGradient id="tileRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5A5E6B" stop-opacity="0.75"/>
+      <stop offset="45%" stop-color="#35373F" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#1F2026" stop-opacity="0.8"/>
+    </linearGradient>
+
+    <!-- Soft ambient glow behind rocket -->
+    <radialGradient id="centerGlow" cx="0.52" cy="0.48" r="0.42">
+      <stop offset="0%" stop-color="#007ACC" stop-opacity="0.30"/>
+      <stop offset="65%" stop-color="#6E3DD6" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#007ACC" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Warm thruster ambient glow -->
+    <radialGradient id="flameGlow" cx="0.5" cy="0.2" r="0.55">
+      <stop offset="0%" stop-color="#FF8C24" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FF8C24" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Sleek silver-cyan rocket hull -->
+    <linearGradient id="rocketBody" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#D4F0FF"/>
+      <stop offset="100%" stop-color="#79CEFF"/>
+    </linearGradient>
+
+    <!-- Right-side hull shadow -->
+    <linearGradient id="rocketShadow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0E6DB8" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#004C8C" stop-opacity="0.28"/>
+    </linearGradient>
+
+    <!-- Rocket nose & fins accent (VS Purple -> Indigo) -->
+    <linearGradient id="rocketAccent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#A87BFF"/>
+      <stop offset="55%" stop-color="#7A44E0"/>
+      <stop offset="100%" stop-color="#4E23A8"/>
+    </linearGradient>
+
+    <!-- Fin depth highlight -->
+    <linearGradient id="finLeft" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#56CCFF"/>
+      <stop offset="100%" stop-color="#007ACC"/>
+    </linearGradient>
+
+    <!-- Thruster flame (Gold -> VS Orange -> Ember) -->
+    <linearGradient id="flameOuter" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFD166"/>
+      <stop offset="50%" stop-color="#FF7A18"/>
+      <stop offset="100%" stop-color="#CA5100"/>
+    </linearGradient>
+
+    <linearGradient id="flameInner" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFBE0"/>
+      <stop offset="100%" stop-color="#FFC13B"/>
+    </linearGradient>
+
+    <!-- Nozzle metallic gradient -->
+    <linearGradient id="nozzle" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#5A6070"/>
+      <stop offset="50%" stop-color="#3C404B"/>
+      <stop offset="100%" stop-color="#252830"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded Squircle Tile -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tileBg)" stroke="url(#tileRim)" stroke-width="2.5"/>
+
+  <!-- Subtle inner glow -->
+  <circle cx="128" cy="128" r="98" fill="url(#centerGlow)"/>
+
+  <!-- Centered Rocket angled upward-right -->
+  <g transform="translate(134 120) rotate(40) scale(1.82)">
+    <!-- Soft thruster glow -->
+    <ellipse cx="0" cy="48" rx="22" ry="30" fill="url(#flameGlow)"/>
+
+    <!-- Thruster Flame -->
+    <path d="M -11 28 C -13 44, -6 60, 0 69 C 6 60, 13 44, 11 28 Z" fill="url(#flameOuter)"/>
+    <path d="M -6 28 C -7 39, -3 50, 0 56 C 3 50, 7 39, 6 28 Z" fill="url(#flameInner)"/>
+
+    <!-- Left & Right Stabilizer Fins -->
+    <path d="M -18 4 L -36 28 Q -38 32 -33 32 L -15 26 Z" fill="url(#finLeft)"/>
+    <path d="M 18 4 L 36 28 Q 38 32 33 32 L 15 26 Z" fill="url(#rocketAccent)"/>
+
+    <!-- Center Fin Ridge -->
+    <path d="M -3 12 L 0 32 L 3 12 Z" fill="#007ACC" opacity="0.55"/>
+
+    <!-- Engine Nozzle -->
+    <path d="M -12 24 L -15 31 L 15 31 L 12 24 Z" fill="url(#nozzle)"/>
+
+    <!-- Rocket Fuselage -->
+    <path d="M 0 -58
+             C 15 -40, 22 -14, 21 20
+             Q 21 26 14 26
+             L -14 26
+             Q -21 26 -21 20
+             C -22 -14, -15 -40, 0 -58 Z"
+          fill="url(#rocketBody)"/>
+
+    <!-- Right-side shading on fuselage for volume -->
+    <path d="M 0 -58
+             C 15 -40, 22 -14, 21 20
+             Q 21 26 14 26
+             L 0 26 Z"
+          fill="url(#rocketShadow)"/>
+
+    <!-- Nose Cone Cap -->
+    <path d="M 0 -58 C 10 -46, 16 -33, 18.2 -23 L -18.2 -23 C -16 -33, -10 -46, 0 -58 Z"
+          fill="url(#rocketAccent)"/>
+
+    <!-- Subtle nose cone specular streak -->
+    <path d="M -2 -53 C -7 -44, -11 -35, -13 -26 L -7 -26 C -5.5 -35, -3 -44, -1 -51 Z"
+          fill="#FFFFFF" opacity="0.22"/>
+
+    <!-- Collar stripe under nose cone -->
+    <path d="M -18.4 -23 L 18.4 -23 L 18.8 -19 L -18.8 -19 Z" fill="#56CCFF" opacity="0.85"/>
+
+    <!-- Porthole Window -->
+    <circle cx="0" cy="-2" r="10.5" fill="#18202C" stroke="#56CCFF" stroke-width="2.8"/>
+    <circle cx="0" cy="-2" r="7.2" fill="#0F1722"/>
+    <circle cx="-2.8" cy="-4.8" r="2.6" fill="#E8F8FF" opacity="0.85"/>
+    <circle cx="2.5" cy="1.8" r="1.1" fill="#56CCFF" opacity="0.5"/>
+  </g>
+</svg>
