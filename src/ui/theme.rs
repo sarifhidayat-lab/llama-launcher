@@ -323,3 +323,202 @@ pub fn glass_console_frame() -> Frame {
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::same(8))
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerSide {
+    #[allow(dead_code)]
+    Left,
+    Right,
+}
+
+/// Full-height edge slide-over drawer overlay (dimmed scrim + sticky header + scrollable body + sticky footer).
+/// Closes on `[X]`, `Esc`, or clicking the dimmed scrim outside the drawer.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_side_drawer(
+    ctx: &egui::Context,
+    id: &str,
+    side: DrawerSide,
+    title: &str,
+    open: &mut bool,
+    header_extra: impl FnOnce(&mut egui::Ui),
+    body: impl FnOnce(&mut egui::Ui),
+    footer: impl FnOnce(&mut egui::Ui),
+) {
+    if !*open {
+        return;
+    }
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        return;
+    }
+
+    let screen = ctx.screen_rect();
+    let drawer_w = (screen.width() * 0.48)
+        .clamp(500.0, 780.0)
+        .min((screen.width() - 48.0).max(360.0));
+    let (drawer_rect, scrim_rect) = match side {
+        DrawerSide::Right => (
+            egui::Rect::from_min_max(
+                egui::pos2(screen.right() - drawer_w, screen.top()),
+                screen.max,
+            ),
+            egui::Rect::from_min_max(
+                screen.min,
+                egui::pos2(screen.right() - drawer_w, screen.bottom()),
+            ),
+        ),
+        DrawerSide::Left => (
+            egui::Rect::from_min_max(
+                screen.min,
+                egui::pos2(screen.left() + drawer_w, screen.bottom()),
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left() + drawer_w, screen.top()),
+                screen.max,
+            ),
+        ),
+    };
+
+    // 1. Dimmed clickable scrim covering only the non-drawer area (never interferes with drawer ComboBoxes)
+    egui::Area::new(egui::Id::new((id, "scrim")))
+        .order(egui::Order::Middle)
+        .fixed_pos(scrim_rect.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(scrim_rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 125));
+            if resp.clicked() {
+                *open = false;
+            }
+        });
+
+    // 2. Full-height edge-docked drawer panel
+    let mut close_clicked = false;
+    egui::Area::new(egui::Id::new((id, "panel")))
+        .order(egui::Order::Middle)
+        .fixed_pos(drawer_rect.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let panel_frame = Frame::new()
+                .fill(BG_CANVAS)
+                .stroke(Stroke::new(1.0, VS_BORDER_CONTROL))
+                .shadow(Shadow {
+                    offset: [if side == DrawerSide::Right { -6 } else { 6 }, 0],
+                    blur: 22,
+                    spread: 0,
+                    color: Color32::from_black_alpha(140),
+                })
+                .inner_margin(Margin::same(0));
+
+            panel_frame.show(ui, |ui| {
+                ui.set_min_size(drawer_rect.size());
+                ui.set_max_size(drawer_rect.size());
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                let header_h = 46.0;
+                let footer_h = 54.0;
+                let body_h = (drawer_rect.height() - header_h - footer_h - 4.0).max(120.0);
+
+                // --- Sticky Header ---
+                Frame::new()
+                    .fill(VS_SURFACE)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(drawer_rect.width() - 32.0, header_h - 20.0));
+                        ui.horizontal(|ui| {
+                            // Crisp circular close button (like the reference screenshot)
+                            let (btn_rect, btn_resp) =
+                                ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                            let center = btn_rect.center();
+                            let bg = if btn_resp.hovered() {
+                                VS_WIDGET_HOVER
+                            } else {
+                                VS_WIDGET_IDLE
+                            };
+                            let p = ui.painter();
+                            p.circle(
+                                center,
+                                11.0,
+                                bg,
+                                Stroke::new(1.0, VS_BORDER_CONTROL),
+                            );
+                            let x_col = if btn_resp.hovered() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            };
+                            let r = 4.0;
+                            p.line_segment(
+                                [center + egui::vec2(-r, -r), center + egui::vec2(r, r)],
+                                Stroke::new(1.5, x_col),
+                            );
+                            p.line_segment(
+                                [center + egui::vec2(r, -r), center + egui::vec2(-r, r)],
+                                Stroke::new(1.5, x_col),
+                            );
+                            if btn_resp.on_hover_text("Close (Esc)").clicked() {
+                                close_clicked = true;
+                            }
+
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(title)
+                                        .strong()
+                                        .size(14.5)
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                header_extra(ui);
+                            });
+                        });
+                    });
+
+                // Header divider
+                let (hsep, _) =
+                    ui.allocate_exact_size(egui::vec2(drawer_rect.width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(hsep, 0.0, VS_BORDER);
+
+                // --- Scrollable Body ---
+                Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.set_min_size(egui::vec2(drawer_rect.width() - 32.0, body_h - 24.0));
+                        ui.set_max_size(egui::vec2(drawer_rect.width() - 32.0, body_h - 24.0));
+                        egui::ScrollArea::vertical()
+                            .id_salt((id, "drawer_body_scroll"))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                body(ui);
+                            });
+                    });
+
+                // Footer divider
+                let (fsep, _) =
+                    ui.allocate_exact_size(egui::vec2(drawer_rect.width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(fsep, 0.0, VS_BORDER);
+
+                // --- Sticky Footer ---
+                Frame::new()
+                    .fill(VS_SURFACE)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(drawer_rect.width() - 32.0, footer_h - 20.0));
+                        ui.horizontal(|ui| {
+                            footer(ui);
+                        });
+                    });
+            });
+        });
+
+    if close_clicked {
+        *open = false;
+    }
+}

@@ -640,6 +640,10 @@ impl LlamaInstallation {
     }
 }
 
+fn default_hf_parallel_connections() -> u8 {
+    4
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub llama_server_path: PathBuf,
@@ -653,6 +657,8 @@ pub struct AppConfig {
     pub openwebui_api_key: String,
     #[serde(default)]
     pub hf_token: String,
+    #[serde(default = "default_hf_parallel_connections")]
+    pub hf_parallel_connections: u8,
     #[serde(default)]
     pub active_skills: Vec<String>,
     #[serde(default)]

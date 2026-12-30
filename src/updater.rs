@@ -1,8 +1,6 @@
 use crate::hardware::apply_shared_lib_env_tokio;
 use crate::model::LlamaInstallation;
-use crate::store::parse_split_gguf_stem;
-use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -29,20 +27,6 @@ pub struct LlamaReleaseInfo {
 }
 
 #[derive(Debug, Clone)]
-pub struct HfGgufItem {
-    pub display_name: String,
-    pub files: Vec<HfFileEntry>,
-    pub total_bytes: u64,
-    pub is_mmproj: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct HfFileEntry {
-    pub path: String,
-    pub size_bytes: u64,
-}
-
-#[derive(Debug, Clone)]
 pub enum DownloadEvent {
     Progress {
         label: String,
@@ -51,10 +35,6 @@ pub enum DownloadEvent {
     },
     Status(String),
     LlamaInstalled(LlamaInstallation),
-    HfFinished {
-        dest_dir: PathBuf,
-        files_count: usize,
-    },
     Error(String),
     Cancelled,
 }
@@ -111,36 +91,58 @@ pub fn parse_build_number_from_path(path: &Path) -> Option<u32> {
     })
 }
 
-pub fn infer_backend_from_asset_name(name: &str) -> String {
-    let low = name.to_ascii_lowercase();
-    if low.contains("cuda") {
-        // Preserve cuda version like cuda-12.4 or cuda-13.5 when present
-        if let Some(after) = low.split("cuda-").nth(1) {
-            let ver: String = after
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            if !ver.is_empty() {
-                return format!("cuda-{ver}");
-            }
-        }
-        "cuda".to_string()
-    } else if low.contains("vulkan") {
-        "vulkan".to_string()
-    } else if low.contains("sycl") {
-        "sycl".to_string()
-    } else if low.contains("hip") || low.contains("rocm") {
-        "rocm".to_string()
-    } else if low.contains("macos") || low.contains("metal") {
-        "metal".to_string()
-    } else if low.contains("opencl") {
-        "opencl".to_string()
-    } else {
-        "cpu".to_string()
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAssetPattern {
+    pub os: String,
+    pub variant: String,
+    pub arch: String,
 }
 
-/// Filter GitHub release assets for the specified OS (`windows`/`linux`/`macos`) and arch (`x86_64`/`aarch64`).
+fn strip_archive_ext(name: &str) -> &str {
+    name.strip_suffix(".tar.gz")
+        .or_else(|| name.strip_suffix(".tgz"))
+        .or_else(|| name.strip_suffix(".zip"))
+        .unwrap_or(name)
+}
+
+/// Dynamically parse `*-bin-<os>[-<variant...>]-<arch>.<ext>` without hardcoding backend variants.
+/// Examples:
+/// - `llama-b13813-bin-win-cuda-13.5-x64.zip` -> os="win", variant="cuda-13.5", arch="x64"
+/// - `llama-b13813-bin-win-openvino-2026.5.1-x64.zip` -> os="win", variant="openvino-2026.5.1", arch="x64"
+/// - `llama-b13813-bin-ubuntu-x64.tar.gz` -> os="ubuntu", variant="cpu", arch="x64"
+/// - `llama-b13813-bin-macos-arm64.tar.gz` -> os="macos", variant="metal", arch="arm64"
+pub fn parse_asset_pattern(name: &str) -> Option<ParsedAssetPattern> {
+    let low = name.to_ascii_lowercase();
+    let stem = strip_archive_ext(&low);
+    let after_bin = stem.split("-bin-").nth(1)?;
+    let parts: Vec<&str> = after_bin.split('-').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let os = parts[0].to_string();
+    let arch = parts[parts.len() - 1].to_string();
+    let middle = if parts.len() > 2 {
+        parts[1..parts.len() - 1].join("-")
+    } else if os == "macos" {
+        "metal".to_string()
+    } else {
+        "cpu".to_string()
+    };
+    Some(ParsedAssetPattern {
+        os,
+        variant: middle,
+        arch,
+    })
+}
+
+pub fn infer_backend_from_asset_name(name: &str) -> String {
+    parse_asset_pattern(name)
+        .map(|p| p.variant)
+        .unwrap_or_else(|| "cpu".to_string())
+}
+
+/// Filter GitHub release assets for the specified OS (`windows`/`linux`/`macos`) and arch (`x86_64`/`aarch64`)
+/// using the structural `llama-*-bin-<os>[-<variant>]-<arch>.<ext>` pattern.
 pub fn filter_assets_for_platform(
     all: &[ReleaseAsset],
     target_os: &str,
@@ -149,24 +151,26 @@ pub fn filter_assets_for_platform(
     all.iter()
         .filter(|a| {
             let low = a.name.to_ascii_lowercase();
-            // Skip companion cudart zips & source/debug archives from primary dropdown
-            if !low.starts_with("llama-") || low.contains("cudart") || low.contains("xcframework") {
+            // Skip companion cudart zips & non-binary archives from primary dropdown
+            if !low.starts_with("llama-") || low.contains("cudart") {
                 return false;
             }
-            let is_archive = low.ends_with(".zip") || low.ends_with(".tar.gz");
-            if !is_archive {
+            if !(low.ends_with(".zip") || low.ends_with(".tar.gz") || low.ends_with(".tgz")) {
                 return false;
             }
+            let Some(parsed) = parse_asset_pattern(&low) else {
+                return false;
+            };
             let os_ok = match target_os {
-                "windows" => low.contains("-win-"),
-                "linux" => low.contains("-ubuntu-") || low.contains("-linux-"),
-                "macos" => low.contains("-macos-"),
-                _ => false,
+                "windows" => parsed.os == "win" || parsed.os == "windows",
+                "linux" => parsed.os == "ubuntu" || parsed.os == "linux",
+                "macos" => parsed.os == "macos" || parsed.os == "darwin",
+                _ => parsed.os == target_os,
             };
             let arch_ok = match target_arch {
-                "x86_64" => low.contains("x64") || low.contains("x86_64"),
-                "aarch64" => low.contains("arm64") || low.contains("aarch64"),
-                _ => true,
+                "x86_64" => parsed.arch == "x64" || parsed.arch == "x86_64",
+                "aarch64" => parsed.arch == "arm64" || parsed.arch == "aarch64",
+                _ => parsed.arch == target_arch,
             };
             os_ok && arch_ok
         })
@@ -174,58 +178,32 @@ pub fn filter_assets_for_platform(
         .collect()
 }
 
-/// Find the matching Windows `cudart-llama-bin-win-cuda-<ver>-x64.zip` companion asset if needed.
+/// Find the matching `cudart` companion asset dynamically by matching the `bin-<os>-cuda-<ver>-<arch>` suffix
+/// (works for any OS, CUDA version, and CPU architecture without hardcoding).
 pub fn find_companion_cudart(
     primary: &ReleaseAsset,
     all_assets: &[ReleaseAsset],
 ) -> Option<ReleaseAsset> {
     let low = primary.name.to_ascii_lowercase();
-    if !low.contains("-win-cuda-") {
+    let stem = strip_archive_ext(&low);
+    // Extract dynamic `bin-<os>-cuda-<version>-<arch>` tail from primary asset name
+    let idx = stem.find("bin-")?;
+    let bin_tail = &stem[idx..];
+    if !bin_tail.contains("-cuda-") {
         return None;
     }
-    let after = low.split("-win-cuda-").nth(1)?;
-    let ver: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if ver.is_empty() {
-        return None;
-    }
-    let needle = format!("cudart-llama-bin-win-cuda-{ver}");
     all_assets
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().starts_with(&needle))
+        .find(|a| {
+            let al = a.name.to_ascii_lowercase();
+            let a_stem = strip_archive_ext(&al);
+            a_stem.starts_with("cudart-") && a_stem.ends_with(bin_tail)
+        })
         .cloned()
 }
 
-pub async fn fetch_latest_llama_release() -> Result<LlamaReleaseInfo, String> {
-    let http = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
-    let resp = http
-        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
-        .send()
-        .await
-        .map_err(|e| format!("GitHub request failed: {e}"))?;
-
-    if resp.status().as_u16() == 403 {
-        return Err("GitHub API rate limit exceeded (403). Try again later.".to_string());
-    }
-    if !resp.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", resp.status()));
-    }
-
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
-    let tag_name = val["tag_name"]
-        .as_str()
-        .unwrap_or("latest")
-        .to_string();
+fn parse_release_value(val: &serde_json::Value) -> LlamaReleaseInfo {
+    let tag_name = val["tag_name"].as_str().unwrap_or("latest").to_string();
     let html_url = val["html_url"]
         .as_str()
         .unwrap_or("https://github.com/ggml-org/llama.cpp/releases")
@@ -256,12 +234,57 @@ pub async fn fetch_latest_llama_release() -> Result<LlamaReleaseInfo, String> {
         std::env::consts::ARCH,
     );
 
-    Ok(LlamaReleaseInfo {
+    LlamaReleaseInfo {
         tag_name,
         html_url,
         assets,
         all_assets,
-    })
+    }
+}
+
+/// Fetch the latest `ggml-org/llama.cpp` release containing prebuilt binaries for this OS/arch.
+/// Uses `/releases?per_page=12` (instead of `/releases/latest`) because `bNNNNN` binary builds
+/// are published as prereleases and partial CI uploads may temporarily lack platform assets.
+pub async fn fetch_latest_llama_release() -> Result<LlamaReleaseInfo, String> {
+    let http = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let resp = http
+        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12")
+        .send()
+        .await
+        .map_err(|e| format!("GitHub request failed: {e}"))?;
+
+    if resp.status().as_u16() == 403 {
+        return Err("GitHub API rate limit exceeded (403). Try again later.".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+
+    let list: Vec<serde_json::Value> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+
+    let mut fallback: Option<LlamaReleaseInfo> = None;
+    for val in &list {
+        if val["draft"].as_bool() == Some(true) {
+            continue;
+        }
+        let info = parse_release_value(val);
+        if !info.assets.is_empty() {
+            return Ok(info);
+        }
+        if fallback.is_none() {
+            fallback = Some(info);
+        }
+    }
+
+    fallback.ok_or_else(|| "No releases found in ggml-org/llama.cpp".to_string())
 }
 
 async fn stream_download(
@@ -584,194 +607,6 @@ pub async fn download_and_install_llama_asset(
     repaint();
 }
 
-/// Sanitize a relative path from Hugging Face API (reject `..` and root prefixes).
-fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
-    let mut clean = PathBuf::new();
-    for comp in Path::new(rel).components() {
-        match comp {
-            Component::Normal(p) => clean.push(p),
-            Component::CurDir => {}
-            _ => return Err(format!("Unsafe file path in repo: {rel}")),
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err("Empty file path".to_string());
-    }
-    Ok(clean)
-}
-
-pub async fn fetch_hf_gguf_files(
-    repo_id: &str,
-    token: Option<&str>,
-) -> Result<Vec<HfGgufItem>, String> {
-    let repo = repo_id
-        .trim()
-        .trim_start_matches("https://huggingface.co/")
-        .trim_end_matches('/');
-    if !repo.contains('/') {
-        return Err("Repo must be in 'owner/model-name' format".to_string());
-    }
-
-    let http = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("HTTP error: {e}"))?;
-
-    let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
-    let mut req = http.get(&url);
-    if let Some(tok) = token {
-        let t = tok.trim();
-        if !t.is_empty() {
-            req = req.bearer_auth(t);
-        }
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("HF request failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Hugging Face API returned HTTP {}", resp.status()));
-    }
-
-    let arr: Vec<serde_json::Value> = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid HF JSON: {e}"))?;
-
-    let mut groups: BTreeMap<String, Vec<HfFileEntry>> = BTreeMap::new();
-    for entry in arr {
-        if entry["type"].as_str() != Some("file") {
-            continue;
-        }
-        let Some(path) = entry["path"].as_str() else {
-            continue;
-        };
-        if !path.to_ascii_lowercase().ends_with(".gguf") {
-            continue;
-        }
-        // Prefer LFS real size over pointer size
-        let size_bytes = entry["lfs"]["size"]
-            .as_u64()
-            .or_else(|| entry["size"].as_u64())
-            .unwrap_or(0);
-
-        let stem = Path::new(path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(path);
-        let group_key = if let Some((base, _idx, total)) = parse_split_gguf_stem(stem) {
-            format!("{base} ({total} shards)")
-        } else {
-            path.to_string()
-        };
-        groups.entry(group_key).or_default().push(HfFileEntry {
-            path: path.to_string(),
-            size_bytes,
-        });
-    }
-
-    let mut items = Vec::new();
-    for (display_name, mut files) in groups {
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
-        let is_mmproj = display_name.to_ascii_lowercase().contains("mmproj");
-        items.push(HfGgufItem {
-            display_name,
-            files,
-            total_bytes,
-            is_mmproj,
-        });
-    }
-
-    if items.is_empty() {
-        return Err(format!("No .gguf files found in '{repo}'"));
-    }
-    Ok(items)
-}
-
-pub async fn download_hf_item(
-    repo_id: String,
-    item: HfGgufItem,
-    models_root: PathBuf,
-    token: Option<String>,
-    cancel: CancellationToken,
-    tx: mpsc::UnboundedSender<DownloadEvent>,
-    repaint: impl Fn() + Send + Sync + 'static,
-) {
-    let repo = repo_id
-        .trim()
-        .trim_start_matches("https://huggingface.co/")
-        .trim_end_matches('/')
-        .to_string();
-    let repo_dir = match sanitize_rel_path(&repo) {
-        Ok(rel) => models_root.join(rel),
-        Err(e) => {
-            let _ = tx.send(DownloadEvent::Error(e));
-            repaint();
-            return;
-        }
-    };
-
-    let http = match reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(3600))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = tx.send(DownloadEvent::Error(format!("HTTP error: {e}")));
-            repaint();
-            return;
-        }
-    };
-
-    let total_files = item.files.len();
-    for (i, f) in item.files.iter().enumerate() {
-        let rel = match sanitize_rel_path(&f.path) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = tx.send(DownloadEvent::Error(e));
-                repaint();
-                return;
-            }
-        };
-        let dest = repo_dir.join(rel);
-        let url = format!("https://huggingface.co/{repo}/resolve/main/{}", f.path);
-        let lbl = format!("({}/{}) {}", i + 1, total_files, f.path);
-        let _ = tx.send(DownloadEvent::Status(format!("Downloading {lbl}...")));
-        repaint();
-
-        if let Err(e) = stream_download(
-            &http,
-            &url,
-            &dest,
-            token.as_deref(),
-            &lbl,
-            &cancel,
-            &tx,
-            &repaint,
-        )
-        .await
-        {
-            let ev = if e == "CANCELLED" {
-                DownloadEvent::Cancelled
-            } else {
-                DownloadEvent::Error(e)
-            };
-            let _ = tx.send(ev);
-            repaint();
-            return;
-        }
-    }
-
-    let _ = tx.send(DownloadEvent::HfFinished {
-        dest_dir: repo_dir,
-        files_count: total_files,
-    });
-    repaint();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,24 +626,35 @@ mod tests {
             backend: infer_backend_from_asset_name(name),
         };
         let all = vec![
-            mk("llama-b13200-bin-win-cuda-12.4-x64.zip"),
-            mk("cudart-llama-bin-win-cuda-12.4-x64.zip"),
-            mk("llama-b13200-bin-win-vulkan-x64.zip"),
-            mk("llama-b13200-bin-ubuntu-x64.tar.gz"),
-            mk("llama-b13200-bin-macos-arm64.tar.gz"),
+            mk("llama-b13813-bin-win-cuda-13.5-x64.zip"),
+            mk("llama-b13813-bin-win-cuda-13.5-arm64.zip"),
+            mk("cudart-llama-bin-win-cuda-13.5-arm64.zip"),
+            mk("cudart-llama-bin-win-cuda-13.5-x64.zip"),
+            mk("llama-b13813-bin-win-vulkan-x64.zip"),
+            mk("llama-b13813-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            mk("cudart-llama-b13813-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            mk("llama-b13813-bin-macos-arm64.tar.gz"),
         ];
 
         let win = filter_assets_for_platform(&all, "windows", "x86_64");
         assert_eq!(win.len(), 2);
-        let cudart = find_companion_cudart(&win[0], &all);
         assert_eq!(
-            cudart.unwrap().name,
-            "cudart-llama-bin-win-cuda-12.4-x64.zip"
+            find_companion_cudart(&win[0], &all).unwrap().name,
+            "cudart-llama-bin-win-cuda-13.5-x64.zip"
+        );
+        let win_arm = filter_assets_for_platform(&all, "windows", "aarch64");
+        assert_eq!(win_arm.len(), 1);
+        assert_eq!(
+            find_companion_cudart(&win_arm[0], &all).unwrap().name,
+            "cudart-llama-bin-win-cuda-13.5-arm64.zip"
         );
 
         let lin = filter_assets_for_platform(&all, "linux", "x86_64");
         assert_eq!(lin.len(), 1);
-        assert_eq!(lin[0].name, "llama-b13200-bin-ubuntu-x64.tar.gz");
+        assert_eq!(
+            find_companion_cudart(&lin[0], &all).unwrap().name,
+            "cudart-llama-b13813-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        );
 
         let mac = filter_assets_for_platform(&all, "macos", "aarch64");
         assert_eq!(mac.len(), 1);

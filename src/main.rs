@@ -4,6 +4,7 @@ mod benchmark;
 mod cli;
 mod gguf;
 mod hardware;
+mod hf;
 mod model;
 mod opencode;
 mod server;

@@ -39,6 +39,22 @@ pub fn running_registry_path() -> PathBuf {
     app_data_dir().join("running.json")
 }
 
+pub fn downloads_registry_path() -> PathBuf {
+    app_data_dir().join("downloads.json")
+}
+
+pub fn load_downloads() -> Vec<crate::hf::DownloadJobRecord> {
+    let path = downloads_registry_path();
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_downloads(jobs: &[crate::hf::DownloadJobRecord]) -> Result<(), String> {
+    atomic_write_json(&downloads_registry_path(), &jobs)
+}
+
 fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
@@ -175,6 +191,7 @@ pub fn seed_default_config() -> AppConfig {
         openwebui_url: "http://127.0.0.1:3000".to_string(),
         openwebui_api_key: String::new(),
         hf_token: String::new(),
+        hf_parallel_connections: 4,
         active_skills: Vec::new(),
         default_launch_mode: LaunchMode::Detached,
         models: Vec::new(),
@@ -386,6 +403,7 @@ mod tests {
             openwebui_url: String::new(),
             openwebui_api_key: String::new(),
             hf_token: String::new(),
+            hf_parallel_connections: 4,
             active_skills: Vec::new(),
             default_launch_mode: LaunchMode::Detached,
             selected_model_id: Some(model.id.clone()),
@@ -423,6 +441,7 @@ mod tests {
             openwebui_url: String::new(),
             openwebui_api_key: String::new(),
             hf_token: String::new(),
+            hf_parallel_connections: 4,
             active_skills: Vec::new(),
             default_launch_mode: LaunchMode::Detached,
             models: Vec::new(),

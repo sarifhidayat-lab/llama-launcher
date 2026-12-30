@@ -76,7 +76,7 @@ impl Default for DockLayout {
             windows: vec![
                 ToolWindowState {
                     id: ToolWindowId::ModelsExplorer,
-                    side: DockSide::Left,
+                    side: DockSide::Right,
                     mode: PanelMode::Pinned,
                     size: 275.0,
                 },
@@ -87,8 +87,8 @@ impl Default for DockLayout {
                     size: 195.0,
                 },
             ],
-            active_left: Some(ToolWindowId::ModelsExplorer),
-            active_right: None,
+            active_left: None,
+            active_right: Some(ToolWindowId::ModelsExplorer),
             active_bottom: Some(ToolWindowId::OutputConsole),
             active_flyout: None,
             dragging: None,
@@ -101,34 +101,55 @@ impl DockLayout {
         store::app_data_dir().join("layout.json")
     }
 
-    pub fn load() -> Self {
-        let path = Self::layout_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut layout) = serde_json::from_str::<DockLayout>(&raw) {
-                // Ensure all tool windows exist even after upgrades
-                for id in ToolWindowId::ALL {
-                    if !layout.windows.iter().any(|w| w.id == id) {
-                        if let Some(def) = DockLayout::default().windows.into_iter().find(|w| w.id == id) {
-                            layout.windows.push(def);
-                        }
-                    }
+    pub fn user_default_layout_path() -> PathBuf {
+        store::app_data_dir().join("layout_default.json")
+    }
+
+    fn load_from_path(path: &std::path::Path) -> Option<Self> {
+        let raw = fs::read_to_string(path).ok()?;
+        let mut layout = serde_json::from_str::<DockLayout>(&raw).ok()?;
+        // Ensure all tool windows exist even after upgrades
+        for id in ToolWindowId::ALL {
+            if !layout.windows.iter().any(|w| w.id == id) {
+                if let Some(def) = DockLayout::default().windows.into_iter().find(|w| w.id == id) {
+                    layout.windows.push(def);
                 }
-                layout.active_flyout = None;
-                return layout;
             }
         }
-        Self::default()
+        layout.active_flyout = None;
+        layout.dragging = None;
+        Some(layout)
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(data) = serde_json::to_string_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, data).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    pub fn load() -> Self {
+        Self::load_from_path(&Self::layout_path())
+            .or_else(|| Self::load_from_path(&Self::user_default_layout_path()))
+            .unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let path = Self::layout_path();
-        if let Ok(data) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, data);
-        }
+        self.save_to_path(&Self::layout_path());
+    }
+
+    pub fn save_as_default(&self) {
+        self.save_to_path(&Self::user_default_layout_path());
+        self.save();
     }
 
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self::load_from_path(&Self::user_default_layout_path()).unwrap_or_default();
         self.save();
     }
 
@@ -189,21 +210,41 @@ impl DockLayout {
     }
 
     pub fn set_active_for_side(&mut self, side: DockSide, id: ToolWindowId) {
-        match side {
-            DockSide::Left => self.active_left = Some(id),
-            DockSide::Right => self.active_right = Some(id),
-            DockSide::Bottom => self.active_bottom = Some(id),
+        let changed = match side {
+            DockSide::Left => {
+                let c = self.active_left != Some(id);
+                self.active_left = Some(id);
+                c
+            }
+            DockSide::Right => {
+                let c = self.active_right != Some(id);
+                self.active_right = Some(id);
+                c
+            }
+            DockSide::Bottom => {
+                let c = self.active_bottom != Some(id);
+                self.active_bottom = Some(id);
+                c
+            }
+        };
+        if changed {
+            self.save();
         }
     }
 
-    pub fn update_side_size(&mut self, side: DockSide, new_size: f32) {
+    pub fn update_side_size(&mut self, side: DockSide, new_size: f32, pointer_down: bool) {
         if new_size < 100.0 {
             return;
         }
+        let mut changed = false;
         for w in &mut self.windows {
-            if w.side == side && w.mode == PanelMode::Pinned {
+            if w.side == side && w.mode == PanelMode::Pinned && (w.size - new_size).abs() >= 2.0 {
                 w.size = new_size;
+                changed = true;
             }
+        }
+        if changed && !pointer_down {
+            self.save();
         }
     }
 
@@ -725,6 +766,71 @@ pub fn rail_frame() -> Frame {
         .fill(theme::VS_CHROME)
         .stroke(Stroke::new(1.0, theme::VS_BORDER))
         .inner_margin(Margin::symmetric(3, 4))
+}
+
+/// Crisp Visual Studio 2026 vector icon button for collapsed Auto-Hide tool window rails.
+pub fn draw_rail_icon_button(
+    ui: &mut egui::Ui,
+    id: ToolWindowId,
+    active: bool,
+) -> egui::Response {
+    let size = egui::vec2(30.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+
+    let bg = if active {
+        theme::VS_ROW_SELECTED
+    } else if hovered {
+        theme::VS_WIDGET_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if active {
+        Stroke::new(1.0, theme::ACCENT_BLUE)
+    } else {
+        Stroke::NONE
+    };
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(4), bg, border, egui::StrokeKind::Inside);
+
+    let fg = if active || hovered {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    let c = rect.center();
+    let st = Stroke::new(1.4, fg);
+
+    match id {
+        ToolWindowId::ModelsExplorer => {
+            // Isometric 3-layer stack icon (Models / Solution Explorer)
+            let top_pts = vec![
+                c + egui::vec2(0.0, -7.0),
+                c + egui::vec2(7.5, -3.5),
+                c + egui::vec2(0.0, 0.0),
+                c + egui::vec2(-7.5, -3.5),
+            ];
+            p.add(egui::Shape::closed_line(top_pts, st));
+            // Middle layer chevron
+            p.line_segment([c + egui::vec2(-7.5, 0.5), c + egui::vec2(0.0, 4.0)], st);
+            p.line_segment([c + egui::vec2(0.0, 4.0), c + egui::vec2(7.5, 0.5)], st);
+            // Bottom layer chevron
+            p.line_segment([c + egui::vec2(-7.5, 4.0), c + egui::vec2(0.0, 7.5)], st);
+            p.line_segment([c + egui::vec2(0.0, 7.5), c + egui::vec2(7.5, 4.0)], st);
+        }
+        ToolWindowId::OutputConsole => {
+            // Terminal window frame + `>_` prompt
+            let box_rect = egui::Rect::from_center_size(c, egui::vec2(16.0, 13.0));
+            p.rect_stroke(box_rect, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            // `>`
+            p.line_segment([c + egui::vec2(-5.0, -2.5), c + egui::vec2(-2.0, 0.0)], st);
+            p.line_segment([c + egui::vec2(-2.0, 0.0), c + egui::vec2(-5.0, 2.5)], st);
+            // `_`
+            p.line_segment([c + egui::vec2(0.0, 2.5), c + egui::vec2(4.5, 2.5)], st);
+        }
+    }
+
+    resp.on_hover_text(format!("{} (click to fly out)", id.title()))
 }
 
 #[cfg(test)]

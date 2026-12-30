@@ -2,6 +2,7 @@ pub mod benchmark_view;
 pub mod console;
 pub mod dock;
 pub mod editor;
+pub mod hf_view;
 pub mod sidebar;
 pub mod skills_view;
 pub mod theme;
@@ -11,6 +12,10 @@ use crate::benchmark::{
 };
 use crate::gguf::{self, GgufMetadata};
 use crate::hardware::{self, GpuInfo, RamInfo};
+use crate::hf::{
+    self, DownloadJobRecord, DownloadJobStatus, HfCategoryFilter, HfDownloadEvent, HfGgufItem,
+    HfModelSummary, HfSortMode,
+};
 use crate::model::{
     AppConfig, LaunchMode, LaunchProfile, LlamaInstallation, ModelEntry, ServerParams,
 };
@@ -19,10 +24,12 @@ use crate::server::{
     local_connect_host, push_bounded_logs, InstanceSnapshot, InstanceStatus, ServerEvent,
     SlotTelemetry,
 };
-use crate::skills::{self, InstallTarget, SkillEntry};
+use crate::skills::{
+    self, InstallTarget, OnlineSkillItem, OnlineSkillSource, SkillEntry, SkillVerificationReport,
+};
 use crate::store;
 use crate::ui::dock::{DockLayout, DockSide, PanelMode, ToolWindowId};
-use crate::updater::{self, DownloadEvent, HfGgufItem, LlamaReleaseInfo};
+use crate::updater::{self, DownloadEvent, LlamaReleaseInfo};
 use eframe::egui;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -37,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 pub enum WorkspaceView {
     Models,
     Skills,
+    Catalog,
     Settings,
 }
 
@@ -79,9 +87,40 @@ pub enum HardwareEvent {
 #[derive(Debug, Clone)]
 pub enum AsyncUiEvent {
     LlamaRelease(Result<LlamaReleaseInfo, String>),
+    HfCatalog(Result<Vec<HfModelSummary>, String>),
     HfFiles(Result<Vec<HfGgufItem>, String>),
+    HfReadme(Result<String, String>),
+    OnlineSkills(Result<Vec<OnlineSkillItem>, String>),
     RemoteSkills(Result<Vec<SkillEntry>, String>),
+    SkillCheck(SkillVerificationReport),
     SkillSyncToast(String),
+}
+
+pub struct HfJobUiState {
+    pub record: DownloadJobRecord,
+    pub current_file_label: String,
+    pub speed_bps: f64,
+    pub chunk_ratios: Vec<f32>,
+    pub cancel: Option<CancellationToken>,
+}
+
+pub struct HfCatalogState {
+    pub search_query: String,
+    pub sort_mode: HfSortMode,
+    pub category: HfCategoryFilter,
+    pub only_fits_host: bool,
+    pub catalog: Option<Result<Vec<HfModelSummary>, String>>,
+    pub searching: bool,
+    pub selected_repo: String,
+    pub selected_model: Option<HfModelSummary>,
+    pub selected_quant_idx: usize,
+    pub repo_files: Option<Result<Vec<HfGgufItem>, String>>,
+    pub fetching_files: bool,
+    pub repo_readme: Option<Result<String, String>>,
+    pub fetching_readme: bool,
+    pub files_modal_open: bool,
+    pub include_mmproj: bool,
+    pub jobs: Vec<HfJobUiState>,
 }
 
 pub struct SkillCatalogState {
@@ -96,6 +135,16 @@ pub struct SkillCatalogState {
     pub import_url_modal: bool,
     pub import_url_input: String,
     pub importing_remote: bool,
+    pub online_source: OnlineSkillSource,
+    pub online_search: String,
+    pub online_category: String,
+    pub online_items: Option<Result<Vec<OnlineSkillItem>, String>>,
+    pub online_fetching: bool,
+    pub online_url_input: String,
+    pub check_drawer_open: bool,
+    pub check_running: bool,
+    pub check_port: Option<u16>,
+    pub check_report: Option<SkillVerificationReport>,
 }
 
 pub struct ActiveDownload {
@@ -171,13 +220,10 @@ pub struct LlamaLauncherApp {
     pub latest_release: Option<Result<LlamaReleaseInfo, String>>,
     pub checking_release: bool,
     pub selected_asset_idx: usize,
-
-    // Hugging Face pull modal state
-    pub hf_modal_open: bool,
-    pub hf_repo_input: String,
-    pub hf_files: Option<Result<Vec<HfGgufItem>, String>>,
-    pub hf_fetching: bool,
     pub active_download: Option<ActiveDownload>,
+
+    // Hugging Face catalog & parallel resumable downloader state
+    pub hf_ui: HfCatalogState,
 
     pub rt: Arc<Runtime>,
     pub cmd_tx: mpsc::UnboundedSender<AppCommand>,
@@ -189,6 +235,8 @@ pub struct LlamaLauncherApp {
     pub async_rx: mpsc::UnboundedReceiver<AsyncUiEvent>,
     pub dl_tx: mpsc::UnboundedSender<DownloadEvent>,
     pub dl_rx: mpsc::UnboundedReceiver<DownloadEvent>,
+    pub hf_dl_tx: mpsc::UnboundedSender<HfDownloadEvent>,
+    pub hf_dl_rx: mpsc::UnboundedReceiver<HfDownloadEvent>,
     pub egui_ctx: egui::Context,
 }
 
@@ -214,6 +262,25 @@ impl LlamaLauncherApp {
         );
         let (async_tx, async_rx) = mpsc::unbounded_channel();
         let (dl_tx, dl_rx) = mpsc::unbounded_channel();
+        let (hf_dl_tx, hf_dl_rx) = mpsc::unbounded_channel();
+        let persisted_jobs: Vec<HfJobUiState> = store::load_downloads()
+            .into_iter()
+            .map(|mut record| {
+                if matches!(
+                    record.status,
+                    DownloadJobStatus::Downloading | DownloadJobStatus::Queued
+                ) {
+                    record.status = DownloadJobStatus::Paused;
+                }
+                HfJobUiState {
+                    record,
+                    current_file_label: String::new(),
+                    speed_bps: 0.0,
+                    chunk_ratios: Vec::new(),
+                    cancel: None,
+                }
+            })
+            .collect();
         Self {
             config,
             dirty: false,
@@ -241,6 +308,16 @@ impl LlamaLauncherApp {
                 import_url_modal: false,
                 import_url_input: String::new(),
                 importing_remote: false,
+                online_source: OnlineSkillSource::AnthropicSkills,
+                online_search: String::new(),
+                online_category: "All".to_string(),
+                online_items: None,
+                online_fetching: false,
+                online_url_input: String::new(),
+                check_drawer_open: false,
+                check_running: false,
+                check_port: None,
+                check_report: None,
             },
             dock: DockLayout::load(),
             confirm_delete_model: None,
@@ -249,11 +326,25 @@ impl LlamaLauncherApp {
             latest_release: None,
             checking_release: false,
             selected_asset_idx: 0,
-            hf_modal_open: false,
-            hf_repo_input: String::new(),
-            hf_files: None,
-            hf_fetching: false,
             active_download: None,
+            hf_ui: HfCatalogState {
+                search_query: String::new(),
+                sort_mode: HfSortMode::Trending,
+                category: HfCategoryFilter::All,
+                only_fits_host: false,
+                catalog: None,
+                searching: false,
+                selected_repo: String::new(),
+                selected_model: None,
+                selected_quant_idx: 0,
+                repo_files: None,
+                fetching_files: false,
+                repo_readme: None,
+                fetching_readme: false,
+                files_modal_open: false,
+                include_mmproj: true,
+                jobs: persisted_jobs,
+            },
             rt,
             cmd_tx,
             srv_rx,
@@ -264,6 +355,8 @@ impl LlamaLauncherApp {
             async_rx,
             dl_tx,
             dl_rx,
+            hf_dl_tx,
+            hf_dl_rx,
             egui_ctx,
         }
     }
@@ -460,53 +553,305 @@ impl LlamaLauncherApp {
         });
     }
 
-    pub fn trigger_hf_fetch(&mut self) {
-        if self.hf_fetching {
+    pub fn trigger_skill_check(&mut self, preferred_port: Option<u16>) {
+        self.skills_ui.check_drawer_open = true;
+        if self.skills_ui.check_running {
             return;
         }
-        let repo = self.hf_repo_input.trim().to_string();
-        if repo.is_empty() {
-            return;
-        }
-        self.hf_fetching = true;
-        let token = self.effective_hf_token();
+        self.skills_ui.check_running = true;
+
+        // Pick preferred running port, or selected console port, or first running instance
+        let running_server = preferred_port
+            .and_then(|p| self.instances.get(&p))
+            .or_else(|| {
+                self.selected_console_port
+                    .and_then(|p| self.instances.get(&p))
+            })
+            .or_else(|| self.instances.values().next())
+            .map(|inst| {
+                let host = local_connect_host(&inst.snapshot.record.host).to_string();
+                (host, inst.snapshot.record.port)
+            });
+        self.skills_ui.check_port = running_server.as_ref().map(|(_, p)| *p);
+
+        let active_slugs = self.config.active_skills.clone();
+        let all_skills = self.skills_ui.skills.clone();
+        let target = self.skills_ui.target;
+        let oc_path = self.config.opencode_config_path.clone();
+        let proj_dir = self.skills_ui.project_dir.clone();
         let tx = self.async_tx.clone();
         let ctx = self.egui_ctx.clone();
+
         self.rt.spawn(async move {
-            let res = updater::fetch_hf_gguf_files(&repo, token.as_deref()).await;
-            let _ = tx.send(AsyncUiEvent::HfFiles(res));
+            let report = skills::verify_skills_loaded(
+                &active_slugs,
+                &all_skills,
+                running_server,
+                target,
+                &oc_path,
+                proj_dir.as_deref(),
+            )
+            .await;
+            let _ = tx.send(AsyncUiEvent::SkillCheck(report));
             ctx.request_repaint();
         });
     }
 
-    pub fn trigger_hf_download(&mut self, item: HfGgufItem) {
-        if self.active_download.is_some() {
+    pub fn resync_missing_skills(&mut self) {
+        let missing: Vec<String> = self
+            .skills_ui
+            .check_report
+            .as_ref()
+            .map(|r| r.missing_target_slugs.clone())
+            .unwrap_or_default();
+        if missing.is_empty() {
+            self.set_toast("All active skills are already synced to target");
             return;
         }
-        let repo = self.hf_repo_input.trim().to_string();
-        let cancel = CancellationToken::new();
-        self.active_download = Some(ActiveDownload {
-            label: item.display_name.clone(),
-            status: format!("Downloading {}...", item.display_name),
-            downloaded: 0,
-            total: item.total_bytes,
-            cancel: cancel.clone(),
-        });
-        let models_root = self.config.models_dir.clone();
-        let token = self.effective_hf_token();
-        let tx = self.dl_tx.clone();
+        let target = self.skills_ui.target;
+        let oc_path = self.config.opencode_config_path.clone();
+        let proj_dir = self.skills_ui.project_dir.clone();
+        let mut ok_count = 0usize;
+        for slug in &missing {
+            if let Some(sk) = self.skills_ui.skills.iter().find(|s| &s.slug == slug) {
+                if skills::install_skill_to_target(sk, target, &oc_path, proj_dir.as_deref())
+                    .is_ok()
+                {
+                    ok_count += 1;
+                }
+            }
+        }
+        self.refresh_installed_skills();
+        self.set_toast(format!("Synced {ok_count}/{} missing skill(s) to {}", missing.len(), target.label()));
+        let port = self.skills_ui.check_port;
+        self.trigger_skill_check(port);
+    }
+
+    pub fn trigger_online_skills_fetch(&mut self) {
+        if self.skills_ui.online_fetching {
+            return;
+        }
+        self.skills_ui.online_fetching = true;
+        let source = self.skills_ui.online_source;
+        let query = self.skills_ui.online_search.clone();
+        let tx = self.async_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            updater::download_hf_item(
-                repo,
-                item,
-                models_root,
-                token,
-                cancel,
-                tx,
-                move || ctx.request_repaint(),
-            )
-            .await;
+            let res = skills::fetch_online_skills(source, &query).await;
+            let _ = tx.send(AsyncUiEvent::OnlineSkills(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_online_skill_install(&mut self, item: OnlineSkillItem) {
+        if self.skills_ui.importing_remote {
+            return;
+        }
+        self.skills_ui.importing_remote = true;
+        let tx = self.async_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let res = skills::install_online_skill(&item).await;
+            let _ = tx.send(AsyncUiEvent::RemoteSkills(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_hf_catalog_search(&mut self) {
+        if self.hf_ui.searching {
+            return;
+        }
+        self.hf_ui.searching = true;
+        let query = self.hf_ui.search_query.clone();
+        let sort = self.hf_ui.sort_mode;
+        let category = self.hf_ui.category;
+        let token = self.effective_hf_token();
+        let tx = self.async_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let res = hf::search_hf_gguf_models(&query, sort, category, 30, token.as_deref()).await;
+            let _ = tx.send(AsyncUiEvent::HfCatalog(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn host_spec(&self) -> hf::HostSpec {
+        let vram_mib: u32 = self.gpus.iter().map(|g| g.total_mib).sum();
+        let ram_mib: u64 = self.ram.as_ref().map(|r| r.total_mib).unwrap_or(0);
+        hf::HostSpec { vram_mib, ram_mib }
+    }
+
+    pub fn open_hf_repo_files(&mut self, repo_id: String, summary: Option<HfModelSummary>) {
+        let repo = repo_id
+            .trim()
+            .trim_start_matches("https://huggingface.co/")
+            .trim_end_matches('/')
+            .to_string();
+        if repo.is_empty() {
+            return;
+        }
+        self.hf_ui.selected_repo = repo.clone();
+        self.hf_ui.selected_model = summary;
+        self.hf_ui.selected_quant_idx = 0;
+        self.hf_ui.files_modal_open = true;
+        self.hf_ui.fetching_files = true;
+        self.hf_ui.repo_files = None;
+        self.hf_ui.fetching_readme = true;
+        self.hf_ui.repo_readme = None;
+        let token = self.effective_hf_token();
+        let tx = self.async_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let repo_files_clone = repo.clone();
+        let token_files = token.clone();
+        self.rt.spawn(async move {
+            let res = hf::fetch_hf_gguf_files(&repo_files_clone, token_files.as_deref()).await;
+            let _ = tx.send(AsyncUiEvent::HfFiles(res));
+            ctx.request_repaint();
+        });
+        let tx_rm = self.async_tx.clone();
+        let ctx_rm = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let res = hf::fetch_hf_readme(&repo, token.as_deref()).await;
+            let _ = tx_rm.send(AsyncUiEvent::HfReadme(res));
+            ctx_rm.request_repaint();
+        });
+    }
+
+    pub fn persist_hf_downloads(&self) {
+        let recs: Vec<DownloadJobRecord> = self.hf_ui.jobs.iter().map(|j| j.record.clone()).collect();
+        let _ = store::save_downloads(&recs);
+    }
+
+    pub fn has_active_hf_download(&self) -> bool {
+        self.hf_ui
+            .jobs
+            .iter()
+            .any(|j| matches!(j.record.status, DownloadJobStatus::Downloading))
+    }
+
+    pub fn start_hf_download_job(
+        &mut self,
+        repo_id: String,
+        item: HfGgufItem,
+        mmproj: Option<HfGgufItem>,
+    ) {
+        let mut files = item.files.clone();
+        let mut display_name = item.display_name.clone();
+        if let Some(mm) = mmproj {
+            for f in mm.files {
+                if !files.iter().any(|x| x.path == f.path) {
+                    files.push(f);
+                }
+            }
+            display_name.push_str(" + mmproj");
+        }
+
+        // Reuse existing paused/failed job if matching repo & display_name
+        if let Some(existing_id) = self
+            .hf_ui
+            .jobs
+            .iter()
+            .find(|j| {
+                j.record.repo_id == repo_id
+                    && j.record.display_name == display_name
+                    && matches!(
+                        j.record.status,
+                        DownloadJobStatus::Paused | DownloadJobStatus::Failed(_)
+                    )
+            })
+            .map(|j| j.record.id.clone())
+        {
+            self.resume_hf_download_job(&existing_id);
+            return;
+        }
+
+        let conns = self.config.hf_parallel_connections.clamp(1, 8);
+        let Ok(mut record) = DownloadJobRecord::new(
+            repo_id,
+            display_name,
+            files,
+            &self.config.models_dir,
+            conns,
+        ) else {
+            self.set_toast("Invalid repository path for download");
+            return;
+        };
+        record.status = DownloadJobStatus::Downloading;
+        let job_id = record.id.clone();
+
+        let cancel = CancellationToken::new();
+        self.hf_ui.jobs.insert(
+            0,
+            HfJobUiState {
+                record: record.clone(),
+                current_file_label: String::new(),
+                speed_bps: 0.0,
+                chunk_ratios: Vec::new(),
+                cancel: Some(cancel.clone()),
+            },
+        );
+        self.persist_hf_downloads();
+        self.spawn_hf_download_task(record, cancel);
+        self.set_toast(format!("Started parallel download ({conns}x) [{job_id:.8}]"));
+    }
+
+    pub fn pause_hf_download_job(&mut self, job_id: &str) {
+        if let Some(job) = self.hf_ui.jobs.iter_mut().find(|j| j.record.id == job_id) {
+            if let Some(tok) = job.cancel.take() {
+                tok.cancel();
+            }
+            job.record.status = DownloadJobStatus::Paused;
+            job.speed_bps = 0.0;
+        }
+        self.persist_hf_downloads();
+    }
+
+    pub fn resume_hf_download_job(&mut self, job_id: &str) {
+        let conns = self.config.hf_parallel_connections.clamp(1, 8);
+        let mut to_spawn: Option<(DownloadJobRecord, CancellationToken)> = None;
+        if let Some(job) = self.hf_ui.jobs.iter_mut().find(|j| j.record.id == job_id) {
+            if matches!(job.record.status, DownloadJobStatus::Downloading) {
+                return;
+            }
+            let cancel = CancellationToken::new();
+            job.record.connections = conns;
+            job.record.status = DownloadJobStatus::Downloading;
+            job.cancel = Some(cancel.clone());
+            to_spawn = Some((job.record.clone(), cancel));
+        }
+        if let Some((rec, cancel)) = to_spawn {
+            self.persist_hf_downloads();
+            self.spawn_hf_download_task(rec, cancel);
+        }
+    }
+
+    pub fn cancel_and_remove_hf_download_job(&mut self, job_id: &str) {
+        if let Some(pos) = self.hf_ui.jobs.iter().position(|j| j.record.id == job_id) {
+            let job = self.hf_ui.jobs.remove(pos);
+            if let Some(tok) = job.cancel {
+                tok.cancel();
+            }
+            if !matches!(job.record.status, DownloadJobStatus::Completed) {
+                hf::cleanup_job_partial_files(&job.record.dest_dir, &job.record.files);
+            }
+        }
+        self.persist_hf_downloads();
+    }
+
+    pub fn clear_completed_hf_downloads(&mut self) {
+        self.hf_ui
+            .jobs
+            .retain(|j| !matches!(j.record.status, DownloadJobStatus::Completed));
+        self.persist_hf_downloads();
+    }
+
+    fn spawn_hf_download_task(&self, record: DownloadJobRecord, cancel: CancellationToken) {
+        let token = self.effective_hf_token();
+        let tx = self.hf_dl_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        self.rt.spawn(async move {
+            hf::run_download_job(record, token, cancel, tx, repaint).await;
         });
     }
 
@@ -730,25 +1075,64 @@ impl LlamaLauncherApp {
                     self.selected_asset_idx = 0;
                     self.latest_release = Some(res);
                 }
+                AsyncUiEvent::HfCatalog(res) => {
+                    self.hf_ui.searching = false;
+                    self.hf_ui.catalog = Some(res);
+                }
                 AsyncUiEvent::HfFiles(res) => {
-                    self.hf_fetching = false;
-                    self.hf_files = Some(res);
+                    self.hf_ui.fetching_files = false;
+                    if let Ok(ref items) = res {
+                        let host = self.host_spec();
+                        self.hf_ui.selected_quant_idx =
+                            hf::pick_recommended_quant(items, host).unwrap_or(0);
+                    }
+                    self.hf_ui.repo_files = Some(res);
+                }
+                AsyncUiEvent::HfReadme(res) => {
+                    self.hf_ui.fetching_readme = false;
+                    self.hf_ui.repo_readme = Some(res);
+                }
+                AsyncUiEvent::OnlineSkills(res) => {
+                    self.skills_ui.online_fetching = false;
+                    self.skills_ui.online_items = Some(res);
                 }
                 AsyncUiEvent::RemoteSkills(res) => {
                     self.skills_ui.importing_remote = false;
                     match res {
                         Ok(list) => {
-                            let count = list.len();
-                            if let Some(last) = list.last() {
-                                self.skills_ui.selected_id = Some(last.id.clone());
+                            let mut added = 0usize;
+                            let mut updated = 0usize;
+                            for incoming in list {
+                                if let Some(existing) = self
+                                    .skills_ui
+                                    .skills
+                                    .iter_mut()
+                                    .find(|s| s.slug == incoming.slug)
+                                {
+                                    existing.name = incoming.name;
+                                    existing.description = incoming.description;
+                                    existing.body = incoming.body;
+                                    existing.source = incoming.source;
+                                    self.skills_ui.selected_id = Some(existing.id.clone());
+                                    updated += 1;
+                                } else {
+                                    self.skills_ui.selected_id = Some(incoming.id.clone());
+                                    self.skills_ui.skills.push(incoming);
+                                    added += 1;
+                                }
                             }
-                            self.skills_ui.skills.extend(list);
                             let _ = skills::save_skills(&self.skills_ui.skills);
                             self.skills_ui.import_url_modal = false;
-                            self.set_toast(format!("Imported {count} remote skill(s)"));
+                            self.set_toast(format!(
+                                "Imported {added} new, updated {updated} skill(s)"
+                            ));
                         }
                         Err(e) => self.set_toast(format!("Remote skill import failed: {e}")),
                     }
+                }
+                AsyncUiEvent::SkillCheck(report) => {
+                    self.skills_ui.check_running = false;
+                    self.skills_ui.check_report = Some(report);
                 }
                 AsyncUiEvent::SkillSyncToast(msg) => {
                     self.set_toast(msg);
@@ -785,17 +1169,6 @@ impl LlamaLauncherApp {
                     self.select_llama_installation(exe);
                     self.set_toast(format!("Installed & switched to llama-server {lbl}"));
                 }
-                DownloadEvent::HfFinished {
-                    dest_dir,
-                    files_count,
-                } => {
-                    self.active_download = None;
-                    let added = store::scan_models_into(&mut self.config, &dest_dir);
-                    self.save_config_quiet();
-                    self.set_toast(format!(
-                        "Downloaded {files_count} file(s); added {added} model(s)"
-                    ));
-                }
                 DownloadEvent::Error(e) => {
                     self.active_download = None;
                     self.set_toast(format!("Download error: {e}"));
@@ -805,6 +1178,85 @@ impl LlamaLauncherApp {
                     self.set_toast("Download cancelled");
                 }
             }
+        }
+
+        let mut hf_jobs_dirty = false;
+        while let Ok(ev) = self.hf_dl_rx.try_recv() {
+            match ev {
+                HfDownloadEvent::Progress {
+                    job_id,
+                    file_label,
+                    downloaded,
+                    total,
+                    speed_bps,
+                    chunk_ratios,
+                } => {
+                    if let Some(job) = self.hf_ui.jobs.iter_mut().find(|j| j.record.id == job_id) {
+                        job.current_file_label = file_label;
+                        job.record.downloaded_bytes = downloaded;
+                        if total > 0 {
+                            job.record.total_bytes = total;
+                        }
+                        job.speed_bps = speed_bps;
+                        job.chunk_ratios = chunk_ratios;
+                    }
+                }
+                HfDownloadEvent::Paused {
+                    job_id,
+                    downloaded,
+                    total,
+                } => {
+                    if let Some(job) = self.hf_ui.jobs.iter_mut().find(|j| j.record.id == job_id) {
+                        job.record.status = DownloadJobStatus::Paused;
+                        job.record.downloaded_bytes = downloaded;
+                        if total > 0 {
+                            job.record.total_bytes = total;
+                        }
+                        job.speed_bps = 0.0;
+                        job.cancel = None;
+                    }
+                    hf_jobs_dirty = true;
+                }
+                HfDownloadEvent::Completed {
+                    job_id,
+                    dest_dir,
+                    files_count,
+                } => {
+                    if let Some(job) = self.hf_ui.jobs.iter_mut().find(|j| j.record.id == job_id) {
+                        job.record.status = DownloadJobStatus::Completed;
+                        job.record.downloaded_bytes = job.record.total_bytes;
+                        job.speed_bps = 0.0;
+                        job.cancel = None;
+                    }
+                    hf_jobs_dirty = true;
+                    let added = store::scan_models_into(&mut self.config, &dest_dir);
+                    self.save_config_quiet();
+                    self.set_toast(format!(
+                        "Download complete ({files_count} file(s)); added {added} model(s)"
+                    ));
+                }
+                HfDownloadEvent::Failed {
+                    job_id,
+                    error,
+                    downloaded,
+                    total,
+                } => {
+                    if let Some(job) = self.hf_ui.jobs.iter_mut().find(|j| j.record.id == job_id) {
+                        job.record.status = DownloadJobStatus::Failed(error.clone());
+                        job.record.downloaded_bytes = downloaded;
+                        if total > 0 {
+                            job.record.total_bytes = total;
+                        }
+                        job.speed_bps = 0.0;
+                        job.cancel = None;
+                    }
+                    hf_jobs_dirty = true;
+                    self.set_toast(format!("HF download failed: {error}"));
+                }
+            }
+        }
+        if hf_jobs_dirty {
+            self.persist_hf_downloads();
         }
     }
 
@@ -846,8 +1298,8 @@ impl LlamaLauncherApp {
                             self.set_toast(format!("Scanned {}: added {added}", dir.display()));
                             ui.close_menu();
                         }
-                        if ui.button("Pull GGUF from Hugging Face...").clicked() {
-                            self.hf_modal_open = true;
+                        if ui.button("Hugging Face Catalog...").clicked() {
+                            self.active_view = WorkspaceView::Catalog;
                             ui.close_menu();
                         }
                         ui.separator();
@@ -886,6 +1338,10 @@ impl LlamaLauncherApp {
                             self.active_view = WorkspaceView::Skills;
                             ui.close_menu();
                         }
+                        if ui.button("Hugging Face Catalog").clicked() {
+                            self.active_view = WorkspaceView::Catalog;
+                            ui.close_menu();
+                        }
                         if ui.button("Settings").clicked() {
                             self.active_view = WorkspaceView::Settings;
                             ui.close_menu();
@@ -921,6 +1377,11 @@ impl LlamaLauncherApp {
                             ui.close_menu();
                         }
                         ui.separator();
+                        if ui.button("Save Current Layout as Default").clicked() {
+                            self.dock.save_as_default();
+                            self.set_toast("Saved current layout as default");
+                            ui.close_menu();
+                        }
                         if ui.button("Reset Window Layout").clicked() {
                             self.dock.reset();
                             self.set_toast("Reset Visual Studio window layout");
@@ -928,7 +1389,7 @@ impl LlamaLauncherApp {
                         }
                     });
 
-                    // Right-aligned Top-Level Workspace Switcher: Models | Skills | Settings
+                    // Right-aligned Top-Level Workspace Switcher: Models | Skills | Catalog | Settings
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         theme::pill_tab(
@@ -936,6 +1397,12 @@ impl LlamaLauncherApp {
                             &mut self.active_view,
                             WorkspaceView::Settings,
                             "Settings",
+                        );
+                        theme::pill_tab(
+                            ui,
+                            &mut self.active_view,
+                            WorkspaceView::Catalog,
+                            "Catalog",
                         );
                         theme::pill_tab(
                             ui,
@@ -1120,346 +1587,539 @@ impl LlamaLauncherApp {
     }
 
     fn draw_settings(&mut self, ui: &mut egui::Ui) {
+        let label_w = 156.0;
+        let input_w = (ui.available_width() - label_w - 220.0).clamp(260.0, 460.0);
+
+        let settings_row = |ui: &mut egui::Ui, label: &str, ctrl: Box<dyn FnOnce(&mut egui::Ui) + '_>| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(label_w, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(label_w, 22.0));
+                        ui.set_max_size(egui::vec2(label_w, 22.0));
+                        ui.label(egui::RichText::new(label).color(theme::TEXT_SECONDARY));
+                    },
+                );
+                ctrl(ui);
+            });
+        };
+
         egui::ScrollArea::vertical()
             .id_salt("settings_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("Launcher Settings");
-                ui.separator();
-
-                // 1. llama-server Binary Selector
-                theme::glass_card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong("llama-server Selector");
-                        if let Some(b) = self.local_llama_build {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(120, 215, 255),
-                                format!("Active build: b{b}"),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.weak(format!(
-                                "OS: {} / {}",
-                                std::env::consts::OS,
-                                std::env::consts::ARCH
-                            ));
-                        });
-                    });
-                    ui.add_space(4.0);
-
-                    let current_path = self.config.llama_server_path.clone();
-                    let selected_label = self
-                        .config
-                        .llama_installations
-                        .iter()
-                        .find(|i| i.path == current_path)
-                        .map(|i| i.label.clone())
-                        .unwrap_or_else(|| store::infer_install_label(&current_path));
-
-                    let mut switch_to: Option<PathBuf> = None;
-                    let mut remove_path: Option<PathBuf> = None;
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Installed Builds:");
-                        egui::ComboBox::from_id_salt("llama_install_selector")
-                            .width(340.0)
-                            .selected_text(&selected_label)
-                            .show_ui(ui, |ui| {
-                                for inst in &self.config.llama_installations {
-                                    let exists = inst.path.exists();
-                                    let lbl = if exists {
-                                        inst.label.clone()
-                                    } else {
-                                        format!("{} [missing]", inst.label)
-                                    };
-                                    if ui
-                                        .selectable_label(inst.path == current_path, lbl)
-                                        .on_hover_text(inst.path.to_string_lossy().to_string())
-                                        .clicked()
-                                    {
-                                        switch_to = Some(inst.path.clone());
-                                    }
-                                }
-                            });
-
-                        if ui.button("+ Add Existing").clicked() {
-                            let mut dlg = rfd::FileDialog::new();
-                            #[cfg(windows)]
-                            {
-                                dlg = dlg.add_filter("Executable", &["exe"]);
-                            }
-                            if let Some(p) = dlg.pick_file() {
-                                let label = store::infer_install_label(&p);
-                                let (tag, backend) = store::infer_tag_and_backend(&p);
-                                self.config.llama_installations.retain(|i| i.path != p);
-                                self.config.llama_installations.push(LlamaInstallation::new(
-                                    label,
-                                    p.clone(),
-                                    tag,
-                                    backend,
-                                ));
-                                switch_to = Some(p);
-                            }
-                        }
-
-                        if self.config.llama_installations.len() > 1
-                            && ui
-                                .button("Remove Selected")
-                                .on_hover_text("Remove from selector list (does not delete files)")
-                                .clicked()
-                        {
-                            remove_path = Some(current_path.clone());
-                        }
-                    });
-
-                    if let Some(p) = switch_to {
-                        self.select_llama_installation(p);
-                        self.set_toast("Switched active llama-server binary");
-                    }
-                    if let Some(rem) = remove_path {
-                        self.config.llama_installations.retain(|i| i.path != rem);
-                        if let Some(first) = self.config.llama_installations.first() {
-                            let p = first.path.clone();
-                            self.select_llama_installation(p);
-                        }
-                    }
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.weak("Path:");
-                        ui.monospace(self.config.llama_server_path.to_string_lossy().to_string());
-                    });
-                });
-
-                ui.add_space(8.0);
-
-                // 2. llama.cpp Release Downloader (Cross-Platform)
-                theme::glass_card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong("llama.cpp Binary Downloader (GitHub Releases)");
+                // Header row with title + quick actions
+                ui.horizontal(|ui| {
+                    ui.strong(egui::RichText::new("Launcher Settings").size(15.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(
-                                !self.checking_release,
-                                egui::Button::new(if self.checking_release {
-                                    "Checking..."
-                                } else {
-                                    "Check Latest Release"
-                                }),
+                            .button(egui::RichText::new("Stop All Servers").color(theme::ACCENT_RED))
+                            .clicked()
+                        {
+                            self.send_cmd(AppCommand::StopAll { done: None });
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new("Save & Recheck GPU")
+                                    .color(theme::ACCENT_CYAN)
+                                    .strong(),
                             )
                             .clicked()
                         {
-                            self.trigger_release_check();
+                            self.save_config_quiet();
+                            self.refresh_opencode_registered();
+                            self.send_cmd(AppCommand::RefreshDevices {
+                                llama_exe: self.config.llama_server_path.clone(),
+                            });
+                            self.set_toast("Saved settings & rechecked GPU devices");
                         }
                     });
+                });
+                ui.add_space(8.0);
 
-                    if let Some(res) = self.latest_release.clone() {
-                        ui.add_space(4.0);
-                        match res {
-                            Ok(rel) => {
-                                ui.horizontal_wrapped(|ui| {
+                // 1. llama-server Binary Selector
+                let build_summary = match self.local_llama_build {
+                    Some(b) => format!("b{b}  |  {}/{}", std::env::consts::OS, std::env::consts::ARCH),
+                    None => format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+                };
+                let mut switch_to: Option<PathBuf> = None;
+                let mut remove_path: Option<PathBuf> = None;
+                let current_path = self.config.llama_server_path.clone();
+                let selected_label = self
+                    .config
+                    .llama_installations
+                    .iter()
+                    .find(|i| i.path == current_path)
+                    .map(|i| i.label.clone())
+                    .unwrap_or_else(|| store::infer_install_label(&current_path));
+
+                editor::draw_section_card(
+                    ui,
+                    "settings_sec_selector",
+                    "llama-server Binary Selector",
+                    &build_summary,
+                    true,
+                    |ui| {
+                        settings_row(
+                            ui,
+                            "Installed Builds:",
+                            Box::new(|ui| {
+                                egui::ComboBox::from_id_salt("llama_install_selector")
+                                    .width(input_w)
+                                    .selected_text(&selected_label)
+                                    .show_ui(ui, |ui| {
+                                        for inst in &self.config.llama_installations {
+                                            let exists = inst.path.exists();
+                                            let lbl = if exists {
+                                                inst.label.clone()
+                                            } else {
+                                                format!("{} [missing]", inst.label)
+                                            };
+                                            if ui
+                                                .selectable_label(inst.path == current_path, lbl)
+                                                .on_hover_text(
+                                                    inst.path.to_string_lossy().to_string(),
+                                                )
+                                                .clicked()
+                                            {
+                                                switch_to = Some(inst.path.clone());
+                                            }
+                                        }
+                                    });
+
+                                if ui.button("+ Add Existing").clicked() {
+                                    let mut dlg = rfd::FileDialog::new();
+                                    #[cfg(windows)]
+                                    {
+                                        dlg = dlg.add_filter("Executable", &["exe"]);
+                                    }
+                                    if let Some(p) = dlg.pick_file() {
+                                        let label = store::infer_install_label(&p);
+                                        let (tag, backend) = store::infer_tag_and_backend(&p);
+                                        self.config.llama_installations.retain(|i| i.path != p);
+                                        self.config.llama_installations.push(
+                                            LlamaInstallation::new(label, p.clone(), tag, backend),
+                                        );
+                                        switch_to = Some(p);
+                                    }
+                                }
+
+                                if self.config.llama_installations.len() > 1
+                                    && ui
+                                        .button("Remove")
+                                        .on_hover_text(
+                                            "Remove from selector list (does not delete files)",
+                                        )
+                                        .clicked()
+                                {
+                                    remove_path = Some(current_path.clone());
+                                }
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "Active Path:",
+                            Box::new(|ui| {
+                                ui.monospace(
+                                    self.config.llama_server_path.to_string_lossy().to_string(),
+                                );
+                            }),
+                        );
+                    },
+                );
+
+                if let Some(p) = switch_to {
+                    self.select_llama_installation(p);
+                    self.set_toast("Switched active llama-server binary");
+                }
+                if let Some(rem) = remove_path {
+                    self.config.llama_installations.retain(|i| i.path != rem);
+                    if let Some(first) = self.config.llama_installations.first() {
+                        let p = first.path.clone();
+                        self.select_llama_installation(p);
+                    }
+                }
+
+                ui.add_space(6.0);
+
+                // 2. llama.cpp Release Downloader (Cross-Platform)
+                let dl_summary = match &self.latest_release {
+                    Some(Ok(rel)) => format!("Latest: {}", rel.tag_name),
+                    Some(Err(_)) => "Check failed".to_string(),
+                    None => "GitHub Releases".to_string(),
+                };
+                let mut check_release_clicked = false;
+                let mut download_asset_idx: Option<usize> = None;
+                let latest_rel_clone = self.latest_release.clone();
+                let checking_rel = self.checking_release;
+                let has_active_dl = self.active_download.is_some();
+
+                editor::draw_section_card(
+                    ui,
+                    "settings_sec_downloader",
+                    "llama.cpp Binary Downloader (GitHub Releases)",
+                    &dl_summary,
+                    true,
+                    |ui| {
+                        settings_row(
+                            ui,
+                            "Release Check:",
+                            Box::new(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !checking_rel,
+                                        egui::Button::new(if checking_rel {
+                                            "Checking..."
+                                        } else {
+                                            "Check Latest Release"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    check_release_clicked = true;
+                                }
+                                if let Some(Ok(ref rel)) = latest_rel_clone {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(90, 225, 130),
+                                        theme::ACCENT_GREEN,
                                         format!("Latest: {}", rel.tag_name),
                                     );
                                     if ui.small_button("Open Release Page").clicked() {
                                         let _ = hardware::open_in_browser(&rel.html_url);
                                     }
-                                });
-                                if rel.assets.is_empty() {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(245, 180, 70),
-                                        format!(
-                                            "No prebuilt assets matched {}/{} in {}",
-                                            std::env::consts::OS,
-                                            std::env::consts::ARCH,
-                                            rel.tag_name
-                                        ),
-                                    );
-                                } else {
-                                    if self.selected_asset_idx >= rel.assets.len() {
-                                        self.selected_asset_idx = 0;
-                                    }
-                                    let chosen = &rel.assets[self.selected_asset_idx];
-                                    let has_cudart =
-                                        updater::find_companion_cudart(chosen, &rel.all_assets)
-                                            .is_some();
+                                }
+                            }),
+                        );
 
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label("Backend Asset:");
-                                        egui::ComboBox::from_id_salt("release_asset_combo")
-                                            .width(380.0)
-                                            .selected_text(format!(
-                                                "[{}] {} ({:.1} MB)",
-                                                chosen.backend,
-                                                chosen.name,
-                                                chosen.size_bytes as f64 / (1024.0 * 1024.0)
-                                            ))
-                                            .show_ui(ui, |ui| {
-                                                for (idx, a) in rel.assets.iter().enumerate() {
-                                                    let lbl = format!(
-                                                        "[{}] {} ({:.1} MB)",
-                                                        a.backend,
-                                                        a.name,
-                                                        a.size_bytes as f64 / (1024.0 * 1024.0)
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut self.selected_asset_idx,
-                                                        idx,
-                                                        lbl,
-                                                    );
-                                                }
-                                            });
-
-                                        if ui
-                                            .add_enabled(
-                                                self.active_download.is_none(),
-                                                egui::Button::new(
-                                                    egui::RichText::new("Download & Switch")
-                                                        .color(theme::ACCENT_GREEN)
-                                                        .strong(),
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.trigger_llama_download(self.selected_asset_idx);
-                                        }
-                                    });
-
-                                    if has_cudart {
-                                        ui.weak(
-                                            "Note: Matching Windows cudart runtime DLL zip will also be downloaded & extracted automatically.",
+                        if let Some(ref res) = latest_rel_clone {
+                            match res {
+                                Ok(rel) => {
+                                    if rel.assets.is_empty() {
+                                        settings_row(
+                                            ui,
+                                            "Status:",
+                                            Box::new(|ui| {
+                                                ui.colored_label(
+                                                    theme::ACCENT_AMBER,
+                                                    format!(
+                                                        "No prebuilt assets matched {}/{} in {}",
+                                                        std::env::consts::OS,
+                                                        std::env::consts::ARCH,
+                                                        rel.tag_name
+                                                    ),
+                                                );
+                                            }),
                                         );
+                                    } else {
+                                        if self.selected_asset_idx >= rel.assets.len() {
+                                            self.selected_asset_idx = 0;
+                                        }
+                                        let chosen = &rel.assets[self.selected_asset_idx];
+                                        let has_cudart = updater::find_companion_cudart(
+                                            chosen,
+                                            &rel.all_assets,
+                                        )
+                                        .is_some();
+
+                                        settings_row(
+                                            ui,
+                                            "Backend Asset:",
+                                            Box::new(|ui| {
+                                                egui::ComboBox::from_id_salt("release_asset_combo")
+                                                    .width(input_w)
+                                                    .selected_text(format!(
+                                                        "[{}] {} ({:.1} MB)",
+                                                        chosen.backend,
+                                                        chosen.name,
+                                                        chosen.size_bytes as f64
+                                                            / (1024.0 * 1024.0)
+                                                    ))
+                                                    .show_ui(ui, |ui| {
+                                                        for (idx, a) in
+                                                            rel.assets.iter().enumerate()
+                                                        {
+                                                            let lbl = format!(
+                                                                "[{}] {} ({:.1} MB)",
+                                                                a.backend,
+                                                                a.name,
+                                                                a.size_bytes as f64
+                                                                    / (1024.0 * 1024.0)
+                                                            );
+                                                            ui.selectable_value(
+                                                                &mut self.selected_asset_idx,
+                                                                idx,
+                                                                lbl,
+                                                            );
+                                                        }
+                                                    });
+
+                                                if ui
+                                                    .add_enabled(
+                                                        !has_active_dl,
+                                                        egui::Button::new(
+                                                            egui::RichText::new("Download & Switch")
+                                                                .color(theme::ACCENT_GREEN)
+                                                                .strong(),
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    download_asset_idx =
+                                                        Some(self.selected_asset_idx);
+                                                }
+                                            }),
+                                        );
+
+                                        if has_cudart {
+                                            settings_row(
+                                                ui,
+                                                "",
+                                                Box::new(|ui| {
+                                                    ui.weak(
+                                                        "Matching Windows cudart runtime DLL zip will also be downloaded automatically.",
+                                                    );
+                                                }),
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                            Err(e) => {
-                                ui.colored_label(egui::Color32::from_rgb(245, 110, 110), e);
+                                Err(e) => {
+                                    settings_row(
+                                        ui,
+                                        "Error:",
+                                        Box::new(|ui| {
+                                            ui.colored_label(theme::ACCENT_RED, e);
+                                        }),
+                                    );
+                                }
                             }
                         }
-                    }
 
-                    self.draw_active_download_bar(ui);
-                });
+                        self.draw_active_download_bar(ui);
+                    },
+                );
 
-                ui.add_space(8.0);
+                if check_release_clicked {
+                    self.trigger_release_check();
+                }
+                if let Some(idx) = download_asset_idx {
+                    self.trigger_llama_download(idx);
+                }
 
-                // 3. Paths & Tokens
+                ui.add_space(6.0);
+
+                // 3. Paths, Integrations & Tokens
                 let mut changed = false;
-                egui::Grid::new("settings_grid")
-                    .num_columns(3)
-                    .spacing([10.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Models Directory:");
-                        let mut dir_str =
-                            self.config.models_dir.to_string_lossy().to_string();
-                        if ui
-                            .add_sized([340.0, 22.0], egui::TextEdit::singleline(&mut dir_str))
-                            .changed()
-                        {
-                            self.config.models_dir = PathBuf::from(dir_str);
-                            changed = true;
-                        }
-                        if ui.button("Browse").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                self.config.models_dir = p;
-                                changed = true;
-                            }
-                        }
-                        ui.end_row();
-
-                        ui.label("OpenCode Config:");
-                        let mut oc_str = self
-                            .config
-                            .opencode_config_path
-                            .to_string_lossy()
-                            .to_string();
-                        if ui
-                            .add_sized([340.0, 22.0], egui::TextEdit::singleline(&mut oc_str))
-                            .changed()
-                        {
-                            self.config.opencode_config_path = PathBuf::from(oc_str);
-                            changed = true;
-                        }
-                        if ui.button("Browse").clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("JSON", &["json"])
-                                .pick_file()
-                            {
-                                self.config.opencode_config_path = p;
-                                changed = true;
-                            }
-                        }
-                        ui.end_row();
-
-                        ui.label("Open WebUI URL:");
-                        if ui
-                            .add_sized(
-                                [340.0, 22.0],
-                                egui::TextEdit::singleline(&mut self.config.openwebui_url)
-                                    .hint_text("http://127.0.0.1:3000"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        ui.weak("For live prompt sync");
-                        ui.end_row();
-
-                        ui.label("Open WebUI API Key:");
-                        if ui
-                            .add_sized(
-                                [340.0, 22.0],
-                                egui::TextEdit::singleline(&mut self.config.openwebui_api_key)
-                                    .password(true)
-                                    .hint_text("sk-... (Open WebUI -> Settings -> Account)"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        ui.weak("Auto-syncs skills");
-                        ui.end_row();
-
-                        ui.label("HF Token (optional):");
-                        if ui
-                            .add_sized(
-                                [340.0, 22.0],
-                                egui::TextEdit::singleline(&mut self.config.hf_token)
-                                    .password(true)
-                                    .hint_text("hf_... (or set HF_TOKEN env var)"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        ui.weak("For gated repos");
-                        ui.end_row();
-                    });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Save Settings & Recheck GPU").clicked() || changed {
-                        self.save_config_quiet();
-                        self.refresh_opencode_registered();
-                        self.send_cmd(AppCommand::RefreshDevices {
-                            llama_exe: self.config.llama_server_path.clone(),
-                        });
+                let int_summary = format!(
+                    "{}x HF parallel  |  {}",
+                    self.config.hf_parallel_connections,
+                    if self.effective_hf_token().is_some() {
+                        "HF Token set"
+                    } else {
+                        "Public HF"
                     }
-                    if ui.button("Stop All Running Servers").clicked() {
-                        self.send_cmd(AppCommand::StopAll { done: None });
-                    }
-                });
+                );
+                editor::draw_section_card(
+                    ui,
+                    "settings_sec_paths",
+                    "Paths, Integrations & Tokens",
+                    &int_summary,
+                    true,
+                    |ui| {
+                        settings_row(
+                            ui,
+                            "Models Directory:",
+                            Box::new(|ui| {
+                                let mut dir_str =
+                                    self.config.models_dir.to_string_lossy().to_string();
+                                if ui
+                                    .add_sized(
+                                        [input_w, 22.0],
+                                        egui::TextEdit::singleline(&mut dir_str),
+                                    )
+                                    .changed()
+                                {
+                                    self.config.models_dir = PathBuf::from(dir_str);
+                                    changed = true;
+                                }
+                                if ui.button("Browse").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                        self.config.models_dir = p;
+                                        changed = true;
+                                    }
+                                }
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "OpenCode Config:",
+                            Box::new(|ui| {
+                                let mut oc_str =
+                                    self.config.opencode_config_path.to_string_lossy().to_string();
+                                if ui
+                                    .add_sized(
+                                        [input_w, 22.0],
+                                        egui::TextEdit::singleline(&mut oc_str),
+                                    )
+                                    .changed()
+                                {
+                                    self.config.opencode_config_path = PathBuf::from(oc_str);
+                                    changed = true;
+                                }
+                                if ui.button("Browse").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("JSON", &["json"])
+                                        .pick_file()
+                                    {
+                                        self.config.opencode_config_path = p;
+                                        changed = true;
+                                    }
+                                }
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "Open WebUI URL:",
+                            Box::new(|ui| {
+                                if ui
+                                    .add_sized(
+                                        [input_w, 22.0],
+                                        egui::TextEdit::singleline(&mut self.config.openwebui_url)
+                                            .hint_text("http://127.0.0.1:3000"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.weak("For live prompt sync");
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "Open WebUI API Key:",
+                            Box::new(|ui| {
+                                if ui
+                                    .add_sized(
+                                        [input_w, 22.0],
+                                        egui::TextEdit::singleline(
+                                            &mut self.config.openwebui_api_key,
+                                        )
+                                        .password(true)
+                                        .hint_text("sk-... (Open WebUI -> Settings -> Account)"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.weak("Auto-syncs skills");
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "HF Token (optional):",
+                            Box::new(|ui| {
+                                if ui
+                                    .add_sized(
+                                        [input_w, 22.0],
+                                        egui::TextEdit::singleline(&mut self.config.hf_token)
+                                            .password(true)
+                                            .hint_text("hf_... (or set HF_TOKEN env var)"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.weak("For gated repos");
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "HF Parallel Downloads:",
+                            Box::new(|ui| {
+                                let prev = self.config.hf_parallel_connections;
+                                egui::ComboBox::from_id_salt("settings_hf_conn_combo")
+                                    .width(90.0)
+                                    .selected_text(format!(
+                                        "{}x",
+                                        self.config.hf_parallel_connections
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for n in [1u8, 2, 4, 8] {
+                                            ui.selectable_value(
+                                                &mut self.config.hf_parallel_connections,
+                                                n,
+                                                format!("{n}x"),
+                                            );
+                                        }
+                                    });
+                                if self.config.hf_parallel_connections != prev {
+                                    changed = true;
+                                }
+                                ui.weak("Parallel HTTP Range connections per file");
+                            }),
+                        );
+                    },
+                );
 
-                ui.add_space(12.0);
-                ui.weak(format!("Config file: {}", store::store_path().display()));
-                ui.weak(format!(
-                    "Managed binaries folder: {}",
-                    store::binaries_dir().display()
-                ));
-                ui.weak(format!(
-                    "Detached PID registry: {}",
-                    store::running_registry_path().display()
-                ));
-                ui.weak(format!("Logs folder: {}", store::logs_dir().display()));
+                if changed {
+                    self.save_config_quiet();
+                    self.refresh_opencode_registered();
+                }
+
+                ui.add_space(6.0);
+
+                // 4. Data & Diagnostics (Collapsed by default)
+                editor::draw_section_card(
+                    ui,
+                    "settings_sec_data",
+                    "Data & Diagnostics",
+                    "store.json  |  running.json  |  downloads.json  |  logs/",
+                    false,
+                    |ui| {
+                        settings_row(
+                            ui,
+                            "Config File:",
+                            Box::new(|ui| {
+                                ui.monospace(store::store_path().to_string_lossy().to_string());
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "Managed Binaries:",
+                            Box::new(|ui| {
+                                ui.monospace(store::binaries_dir().to_string_lossy().to_string());
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "Detached PID Registry:",
+                            Box::new(|ui| {
+                                ui.monospace(
+                                    store::running_registry_path().to_string_lossy().to_string(),
+                                );
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "Downloads Registry:",
+                            Box::new(|ui| {
+                                ui.monospace(
+                                    store::downloads_registry_path()
+                                        .to_string_lossy()
+                                        .to_string(),
+                                );
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "Logs Folder:",
+                            Box::new(|ui| {
+                                ui.monospace(store::logs_dir().to_string_lossy().to_string());
+                            }),
+                        );
+                    },
+                );
             });
     }
 
@@ -1496,94 +2156,6 @@ impl LlamaLauncherApp {
             }
         }
     }
-
-    fn draw_hf_modal(&mut self, ctx: &egui::Context) {
-        if !self.hf_modal_open {
-            return;
-        }
-        let mut open = self.hf_modal_open;
-        let mut download_item: Option<HfGgufItem> = None;
-
-        egui::Window::new("Pull GGUF from Hugging Face")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(600.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Repo ID:");
-                    let resp = ui.add_sized(
-                        [360.0, 22.0],
-                        egui::TextEdit::singleline(&mut self.hf_repo_input)
-                            .hint_text("e.g. bartowski/Qwen2.5-Coder-7B-Instruct-GGUF"),
-                    );
-                    if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        || ui
-                            .add_enabled(
-                                !self.hf_fetching,
-                                egui::Button::new(if self.hf_fetching {
-                                    "Fetching..."
-                                } else {
-                                    "Fetch Files"
-                                }),
-                            )
-                            .clicked()
-                    {
-                        self.trigger_hf_fetch();
-                    }
-                });
-
-                ui.weak(format!(
-                    "Downloads into: {}",
-                    self.config.models_dir.display()
-                ));
-                self.draw_active_download_bar(ui);
-                ui.separator();
-
-                if let Some(res) = &self.hf_files {
-                    match res {
-                        Ok(items) => {
-                            egui::ScrollArea::vertical()
-                                .max_height(320.0)
-                                .show(ui, |ui| {
-                                    for item in items {
-                                        ui.horizontal(|ui| {
-                                            let gb =
-                                                item.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                                            let tag = if item.is_mmproj { " [mmproj]" } else { "" };
-                                            ui.label(format!("{}{tag}", item.display_name));
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .add_enabled(
-                                                            self.active_download.is_none(),
-                                                            egui::Button::new("Download"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        download_item = Some(item.clone());
-                                                    }
-                                                    ui.weak(format!("{gb:.2} GB"));
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
-                        }
-                        Err(e) => {
-                            ui.colored_label(egui::Color32::from_rgb(245, 110, 110), e);
-                        }
-                    }
-                } else {
-                    ui.weak("Enter a Hugging Face repo ID and click 'Fetch Files'.");
-                }
-            });
-
-        self.hf_modal_open = open;
-        if let Some(item) = download_item {
-            self.trigger_hf_download(item);
-        }
-    }
 }
 
 impl eframe::App for LlamaLauncherApp {
@@ -1613,7 +2185,8 @@ impl eframe::App for LlamaLauncherApp {
         self.draw_top_bar(ctx);
 
         // Visual Studio 2026 Dynamic Status Bar (#007ACC Ready | #68217A Running | #CA5100 Busy)
-        let status_bg = if self.bench.running || self.active_download.is_some() {
+        let active_hf = self.has_active_hf_download();
+        let status_bg = if self.bench.running || self.active_download.is_some() || active_hf {
             theme::ACCENT_ORANGE
         } else if !self.instances.is_empty() {
             theme::ACCENT_PURPLE
@@ -1634,6 +2207,23 @@ impl eframe::App for LlamaLauncherApp {
                         msg.clone()
                     } else if let Some(dl) = &self.active_download {
                         dl.status.clone()
+                    } else if let Some(job) = self
+                        .hf_ui
+                        .jobs
+                        .iter()
+                        .find(|j| matches!(j.record.status, DownloadJobStatus::Downloading))
+                    {
+                        let pct = if job.record.total_bytes > 0 {
+                            (job.record.downloaded_bytes as f64 / job.record.total_bytes as f64)
+                                * 100.0
+                        } else {
+                            0.0
+                        };
+                        let mb_s = job.speed_bps / (1024.0 * 1024.0);
+                        format!(
+                            "Downloading {} ({}x): {:.0}% | {:.1} MB/s",
+                            job.record.repo_id, job.record.connections, pct, mb_s
+                        )
                     } else if self.bench.running {
                         format!(
                             "Benchmarking {}/{}: {}",
@@ -1731,6 +2321,7 @@ impl eframe::App for LlamaLauncherApp {
                 )
                 .show(ctx, |ui| match self.active_view {
                     WorkspaceView::Skills => skills_view::draw_skills_view(self, ui),
+                    WorkspaceView::Catalog => hf_view::draw_hf_view(self, ui),
                     WorkspaceView::Settings => self.draw_settings(ui),
                     WorkspaceView::Models => {}
                 });
@@ -1741,20 +2332,17 @@ impl eframe::App for LlamaLauncherApp {
         if !left_rail.is_empty() {
             egui::SidePanel::left("vs_left_rail")
                 .resizable(false)
-                .exact_width(58.0)
+                .exact_width(38.0)
                 .frame(dock::rail_frame())
                 .show(ctx, |ui| {
                     ui.vertical_centered(|ui| {
                         for id in left_rail {
                             let active = self.dock.active_flyout == Some(id);
-                            if ui
-                                .selectable_label(active, id.short_rail_label())
-                                .on_hover_text(format!("Auto-Hide: click to fly out {}", id.title()))
-                                .clicked()
-                            {
+                            if dock::draw_rail_icon_button(ui, id, active).clicked() {
                                 self.dock.active_flyout = if active { None } else { Some(id) };
                                 rail_clicked_this_frame = true;
                             }
+                            ui.add_space(4.0);
                         }
                     });
                 });
@@ -1764,20 +2352,17 @@ impl eframe::App for LlamaLauncherApp {
         if !right_rail.is_empty() {
             egui::SidePanel::right("vs_right_rail")
                 .resizable(false)
-                .exact_width(58.0)
+                .exact_width(38.0)
                 .frame(dock::rail_frame())
                 .show(ctx, |ui| {
                     ui.vertical_centered(|ui| {
                         for id in right_rail {
                             let active = self.dock.active_flyout == Some(id);
-                            if ui
-                                .selectable_label(active, id.short_rail_label())
-                                .on_hover_text(format!("Auto-Hide: click to fly out {}", id.title()))
-                                .clicked()
-                            {
+                            if dock::draw_rail_icon_button(ui, id, active).clicked() {
                                 self.dock.active_flyout = if active { None } else { Some(id) };
                                 rail_clicked_this_frame = true;
                             }
+                            ui.add_space(4.0);
                         }
                     });
                 });
@@ -1792,11 +2377,7 @@ impl eframe::App for LlamaLauncherApp {
                     ui.horizontal(|ui| {
                         for id in bottom_rail {
                             let active = self.dock.active_flyout == Some(id);
-                            if ui
-                                .selectable_label(active, id.title())
-                                .on_hover_text(format!("Auto-Hide: click to fly out {}", id.title()))
-                                .clicked()
-                            {
+                            if dock::draw_rail_icon_button(ui, id, active).clicked() {
                                 self.dock.active_flyout = if active { None } else { Some(id) };
                                 rail_clicked_this_frame = true;
                             }
@@ -1852,8 +2433,9 @@ impl eframe::App for LlamaLauncherApp {
                             self.draw_tool_window_body(active_id, ui);
                         });
                 });
+            let ptr_down = ctx.input(|i| i.pointer.primary_down());
             self.dock
-                .update_side_size(DockSide::Left, resp.response.rect.width());
+                .update_side_size(DockSide::Left, resp.response.rect.width(), ptr_down);
         }
 
         let right_pinned = self.dock.ids_on_side(DockSide::Right, PanelMode::Pinned);
@@ -1900,8 +2482,9 @@ impl eframe::App for LlamaLauncherApp {
                             self.draw_tool_window_body(active_id, ui);
                         });
                 });
+            let ptr_down = ctx.input(|i| i.pointer.primary_down());
             self.dock
-                .update_side_size(DockSide::Right, resp.response.rect.width());
+                .update_side_size(DockSide::Right, resp.response.rect.width(), ptr_down);
         }
 
         let bottom_pinned = self.dock.ids_on_side(DockSide::Bottom, PanelMode::Pinned);
@@ -1945,8 +2528,9 @@ impl eframe::App for LlamaLauncherApp {
                             self.draw_tool_window_body(active_id, ui);
                         });
                 });
+            let ptr_down = ctx.input(|i| i.pointer.primary_down());
             self.dock
-                .update_side_size(DockSide::Bottom, resp.response.rect.height());
+                .update_side_size(DockSide::Bottom, resp.response.rect.height(), ptr_down);
         }
 
         // --- Visual Studio 2026 Central Document Tab Well (Flush Edge-to-Edge) ---
@@ -2006,12 +2590,12 @@ impl eframe::App for LlamaLauncherApp {
                 let (align, offset, max_size) = match st.side {
                     DockSide::Left => (
                         egui::Align2::LEFT_TOP,
-                        egui::vec2(62.0, 68.0),
+                        egui::vec2(42.0, 68.0),
                         egui::vec2(310.0, (screen.height() - 120.0).max(240.0)),
                     ),
                     DockSide::Right => (
                         egui::Align2::RIGHT_TOP,
-                        egui::vec2(-62.0, 68.0),
+                        egui::vec2(-42.0, 68.0),
                         egui::vec2(330.0, (screen.height() - 120.0).max(240.0)),
                     ),
                     DockSide::Bottom => (
@@ -2094,7 +2678,10 @@ impl eframe::App for LlamaLauncherApp {
         dock::handle_drag_drop_overlay(ctx, &mut self.dock);
         }
 
-        self.draw_hf_modal(ctx);
+        // Global right-edge Skill Loaded Checker drawer (accessible from both Skills & Output Console)
+        if self.skills_ui.check_drawer_open {
+            skills_view::draw_skill_check_drawer(self, ctx);
+        }
 
         // Hover overlay when dragging files over the window
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -2129,6 +2716,18 @@ impl eframe::App for LlamaLauncherApp {
         if let Some(dl) = &self.active_download {
             dl.cancel.cancel();
         }
+        for job in &mut self.hf_ui.jobs {
+            if let Some(tok) = job.cancel.take() {
+                tok.cancel();
+            }
+            if matches!(
+                job.record.status,
+                DownloadJobStatus::Downloading | DownloadJobStatus::Queued
+            ) {
+                job.record.status = DownloadJobStatus::Paused;
+            }
+        }
+        self.persist_hf_downloads();
         self.send_cmd(AppCommand::ShutdownManaged);
         std::thread::sleep(Duration::from_millis(150));
     }

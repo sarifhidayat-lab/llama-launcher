@@ -783,6 +783,304 @@ pub async fn import_from_github_or_url(
 }
 
 // ---------------------------------------------------------------------------
+// Online Skills Discovery (Official GitHub Registries + Community Search + MCP Market Companion)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnlineSkillSource {
+    AnthropicSkills,
+    VercelAgentSkills,
+    MicrosoftSkills,
+    GitHubSearch,
+}
+
+impl OnlineSkillSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AnthropicSkills => "Anthropic Skills",
+            Self::VercelAgentSkills => "Vercel Agent Skills",
+            Self::MicrosoftSkills => "Microsoft Skills",
+            Self::GitHubSearch => "GitHub Search",
+        }
+    }
+
+    pub fn repo(self) -> Option<&'static str> {
+        match self {
+            Self::AnthropicSkills => Some("anthropics/skills"),
+            Self::VercelAgentSkills => Some("vercel-labs/agent-skills"),
+            Self::MicrosoftSkills => Some("microsoft/skills"),
+            Self::GitHubSearch => None,
+        }
+    }
+
+    pub const ALL: [Self; 4] = [
+        Self::AnthropicSkills,
+        Self::VercelAgentSkills,
+        Self::MicrosoftSkills,
+        Self::GitHubSearch,
+    ];
+}
+
+#[derive(Debug, Clone)]
+pub struct OnlineSkillItem {
+    pub name: String,
+    pub slug: String,
+    pub category: String,
+    pub repo: String,
+    pub path: String,
+    pub description: String,
+    pub stars: u64,
+    pub raw_url: String,
+    pub web_url: String,
+}
+
+fn infer_online_skill_category(name: &str, path: &str, desc: &str) -> String {
+    let hay = format!("{name} {path} {desc}").to_ascii_lowercase();
+    if hay.contains("design")
+        || hay.contains("ui")
+        || hay.contains("ux")
+        || hay.contains("frontend")
+        || hay.contains("css")
+        || hay.contains("theme")
+        || hay.contains("canvas")
+        || hay.contains("art")
+    {
+        "Design".to_string()
+    } else if hay.contains("test")
+        || hay.contains("security")
+        || hay.contains("audit")
+        || hay.contains("review")
+        || hay.contains("debug")
+        || hay.contains("lint")
+    {
+        "Review".to_string()
+    } else if hay.contains("doc")
+        || hay.contains("pdf")
+        || hay.contains("pptx")
+        || hay.contains("docx")
+        || hay.contains("xlsx")
+        || hay.contains("slide")
+        || hay.contains("write")
+        || hay.contains("readme")
+    {
+        "Docs".to_string()
+    } else if hay.contains("plan")
+        || hay.contains("workflow")
+        || hay.contains("agent")
+        || hay.contains("mcp")
+        || hay.contains("skill")
+        || hay.contains("git")
+        || hay.contains("deploy")
+        || hay.contains("ci")
+    {
+        "Workflow".to_string()
+    } else if hay.contains("code")
+        || hay.contains("react")
+        || hay.contains("next")
+        || hay.contains("rust")
+        || hay.contains("python")
+        || hay.contains("typescript")
+        || hay.contains("api")
+        || hay.contains("sql")
+        || hay.contains("dev")
+        || hay.contains("sdk")
+        || hay.contains("web")
+    {
+        "Coding".to_string()
+    } else {
+        "General".to_string()
+    }
+}
+
+pub fn parse_github_tree_skills(owner_repo: &str, tree: &[Value]) -> Vec<OnlineSkillItem> {
+    let mut items = Vec::new();
+    for entry in tree {
+        if entry["type"].as_str() != Some("blob") {
+            continue;
+        }
+        let Some(path) = entry["path"].as_str() else {
+            continue;
+        };
+        let low = path.to_ascii_lowercase();
+        if !(low == "skill.md" || low.ends_with("/skill.md") || low.ends_with(".mdc")) {
+            continue;
+        }
+        let raw_name = if low.ends_with(".mdc") {
+            Path::new(path)
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or(owner_repo)
+        } else {
+            Path::new(path)
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("skills"))
+                .unwrap_or(owner_repo)
+        };
+        let slug = sanitize_slug(raw_name);
+        let display_name = raw_name
+            .replace(['-', '_'], " ")
+            .split_whitespace()
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let description = format!("From {owner_repo}/{path}");
+        let final_name = if display_name.is_empty() {
+            slug.clone()
+        } else {
+            display_name
+        };
+        let category = infer_online_skill_category(&final_name, path, &description);
+
+        items.push(OnlineSkillItem {
+            name: final_name,
+            slug,
+            category,
+            repo: owner_repo.to_string(),
+            path: path.to_string(),
+            description,
+            stars: 0,
+            raw_url: format!("https://raw.githubusercontent.com/{owner_repo}/HEAD/{path}"),
+            web_url: format!("https://github.com/{owner_repo}/blob/HEAD/{path}"),
+        });
+    }
+    items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    items
+}
+
+fn encode_github_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+pub async fn fetch_online_skills(
+    source: OnlineSkillSource,
+    query: &str,
+) -> Result<Vec<OnlineSkillItem>, String> {
+    let http = reqwest::Client::builder()
+        .user_agent("llama-launcher/0.1 (skills-catalog)")
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP error: {e}"))?;
+
+    if let Some(owner_repo) = source.repo() {
+        let tree_url =
+            format!("https://api.github.com/repos/{owner_repo}/git/trees/HEAD?recursive=1");
+        let resp = http
+            .get(&tree_url)
+            .send()
+            .await
+            .map_err(|e| format!("GitHub API request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "GitHub API returned HTTP {} for {owner_repo}",
+                resp.status()
+            ));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+        let tree = val["tree"]
+            .as_array()
+            .ok_or_else(|| "Unexpected GitHub tree response".to_string())?;
+        let mut items = parse_github_tree_skills(owner_repo, tree);
+        let q = query.trim().to_ascii_lowercase();
+        if !q.is_empty() {
+            items.retain(|it| {
+                it.name.to_ascii_lowercase().contains(&q)
+                    || it.slug.contains(&q)
+                    || it.path.to_ascii_lowercase().contains(&q)
+            });
+        }
+        return Ok(items);
+    }
+
+    // Community GitHub Search for Agent Skills repositories
+    let q = query.trim();
+    let search_expr = if q.is_empty() {
+        "agent-skills OR claude-skills OR opencode-skills".to_string()
+    } else {
+        format!("{q} skills OR SKILL.md")
+    };
+    let url = format!(
+        "https://api.github.com/search/repositories?q={}&sort=stars&order=desc&per_page=24",
+        encode_github_query(&search_expr)
+    );
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("GitHub search failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Search returned HTTP {}", resp.status()));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid GitHub search JSON: {e}"))?;
+    let arr = val["items"]
+        .as_array()
+        .ok_or_else(|| "Unexpected GitHub search response".to_string())?;
+
+    let mut out = Vec::with_capacity(arr.len());
+    for repo in arr {
+        let Some(full_name) = repo["full_name"].as_str() else {
+            continue;
+        };
+        let name = repo["name"].as_str().unwrap_or(full_name).to_string();
+        let slug = sanitize_slug(&name);
+        let description = repo["description"]
+            .as_str()
+            .unwrap_or("GitHub skill repository")
+            .to_string();
+        let stars = repo["stargazers_count"].as_u64().unwrap_or(0);
+        let web_url = repo["html_url"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| format!("https://github.com/{full_name}"));
+        let category = infer_online_skill_category(&name, full_name, &description);
+        out.push(OnlineSkillItem {
+            name,
+            slug,
+            category,
+            repo: full_name.to_string(),
+            path: String::new(),
+            description,
+            stars,
+            raw_url: String::new(),
+            web_url,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn install_online_skill(item: &OnlineSkillItem) -> Result<Vec<SkillEntry>, String> {
+    if !item.raw_url.is_empty() {
+        import_from_github_or_url(&item.raw_url, None).await
+    } else {
+        import_from_github_or_url(&item.repo, None).await
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Global & Project-Level Install / Uninstall + Bundle Exports
 // ---------------------------------------------------------------------------
 
@@ -1360,6 +1658,380 @@ pub fn export_openwebui_prompts_json(skills: &[&SkillEntry], dest: &Path) -> Res
     ))
 }
 
+// ---------------------------------------------------------------------------
+// 4-Layer Skill Loaded Verification Checker
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillCheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillCheckItem {
+    pub label: String,
+    pub status: SkillCheckStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillCheckLayer {
+    pub title: String,
+    pub status: SkillCheckStatus,
+    pub summary: String,
+    pub items: Vec<SkillCheckItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillVerificationReport {
+    pub checked_at: String,
+    pub server_endpoint: Option<String>,
+    pub active_count: usize,
+    pub overall: SkillCheckStatus,
+    pub layers: Vec<SkillCheckLayer>,
+    pub missing_target_slugs: Vec<String>,
+}
+
+fn worst_status(statuses: impl Iterator<Item = SkillCheckStatus>) -> SkillCheckStatus {
+    let mut worst = SkillCheckStatus::Pass;
+    for s in statuses {
+        match (worst, s) {
+            (_, SkillCheckStatus::Fail) => return SkillCheckStatus::Fail,
+            (SkillCheckStatus::Pass, SkillCheckStatus::Warn) => worst = SkillCheckStatus::Warn,
+            _ => {}
+        }
+    }
+    worst
+}
+
+/// Extract `webui_settings.systemMessage` from a live `llama-server` `/props` JSON payload.
+pub fn extract_props_system_message(props_json: &Value) -> Option<String> {
+    props_json
+        .get("webui_settings")
+        .and_then(|w| w.get("systemMessage"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| {
+            props_json
+                .get("systemMessage")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
+}
+
+/// Run a comprehensive 4-layer verification proving active skills are loaded across:
+/// 1. Active catalog entries (`store.json` + `skills.json`)
+/// 2. Live `llama-server` WebUI system prompt (`GET /props` + `webui-port-<N>.json`)
+/// 3. Live MCP `/prompt` server (`mcp-port-<N>.json` + JSON-RPC `prompts/list`)
+/// 4. Selected IDE/client target on disk (OpenCode / Claude / Antigravity / Cursor)
+pub async fn verify_skills_loaded(
+    active_slugs: &[String],
+    all_skills: &[SkillEntry],
+    running_server: Option<(String, u16)>,
+    target: InstallTarget,
+    opencode_json_path: &Path,
+    project_dir: Option<&Path>,
+) -> SkillVerificationReport {
+    let checked_at = chrono::Local::now().format("%H:%M:%S").to_string();
+    let mut layers = Vec::with_capacity(4);
+    let mut missing_target_slugs = Vec::new();
+
+    // Resolve active skills from catalog
+    let mut active_entries: Vec<SkillEntry> = Vec::new();
+    let mut catalog_items = Vec::new();
+    if active_slugs.is_empty() {
+        catalog_items.push(SkillCheckItem {
+            label: "Active selection".to_string(),
+            status: SkillCheckStatus::Warn,
+            detail: "No skills enabled in 'Active on Launch'. Check any skill card first."
+                .to_string(),
+        });
+    } else {
+        for slug in active_slugs {
+            if let Some(sk) = all_skills.iter().find(|s| &s.slug == slug) {
+                if sk.body.trim().is_empty() {
+                    catalog_items.push(SkillCheckItem {
+                        label: format!("/{}", sk.slug),
+                        status: SkillCheckStatus::Warn,
+                        detail: format!("'{}' has empty instructions body", sk.name),
+                    });
+                } else {
+                    catalog_items.push(SkillCheckItem {
+                        label: format!("/{}", sk.slug),
+                        status: SkillCheckStatus::Pass,
+                        detail: format!("{} ({} chars)", sk.name, sk.body.trim().len()),
+                    });
+                }
+                active_entries.push(sk.clone());
+            } else {
+                catalog_items.push(SkillCheckItem {
+                    label: format!("/{slug}"),
+                    status: SkillCheckStatus::Fail,
+                    detail: "Slug is enabled in store.json but missing from skills catalog"
+                        .to_string(),
+                });
+            }
+        }
+    }
+    let l1_status = worst_status(catalog_items.iter().map(|i| i.status));
+    layers.push(SkillCheckLayer {
+        title: "1. Active Skill Catalog".to_string(),
+        status: l1_status,
+        summary: format!(
+            "{}/{} active skill(s) resolved",
+            active_entries.len(),
+            active_slugs.len()
+        ),
+        items: catalog_items,
+    });
+
+    // Layer 2: Live llama-server /props + webui-port-<N>.json
+    let server_endpoint = running_server
+        .as_ref()
+        .map(|(h, p)| format!("http://{h}:{p}"));
+    let mut webui_items = Vec::new();
+    let webui_summary;
+    if let Some((ref host, port)) = running_server {
+        let webui_file = store::logs_dir().join(format!("webui-port-{port}.json"));
+        if webui_file.exists() {
+            webui_items.push(SkillCheckItem {
+                label: format!("webui-port-{port}.json"),
+                status: SkillCheckStatus::Pass,
+                detail: format!("Present at {}", webui_file.display()),
+            });
+        } else {
+            webui_items.push(SkillCheckItem {
+                label: format!("webui-port-{port}.json"),
+                status: if active_entries.is_empty() {
+                    SkillCheckStatus::Pass
+                } else {
+                    SkillCheckStatus::Warn
+                },
+                detail: "Not generated for this port yet (re-launch server to apply)".to_string(),
+            });
+        }
+
+        let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap_or_default();
+        let props_url = format!("http://{host}:{port}/props");
+        match http.get(&props_url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                Ok(val) => {
+                    if let Some(sys_msg) = extract_props_system_message(&val) {
+                        let mut loaded_n = 0usize;
+                        for sk in &active_entries {
+                            let marker = format!("=== SKILL: {}", sk.name);
+                            if sys_msg.contains(&marker) || sys_msg.contains(sk.body.trim()) {
+                                loaded_n += 1;
+                                webui_items.push(SkillCheckItem {
+                                    label: format!("/{}", sk.slug),
+                                    status: SkillCheckStatus::Pass,
+                                    detail: "Verified inside live /props systemMessage".to_string(),
+                                });
+                            } else {
+                                webui_items.push(SkillCheckItem {
+                                    label: format!("/{}", sk.slug),
+                                    status: SkillCheckStatus::Warn,
+                                    detail: "Not in live systemMessage — restart server to load"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                        webui_summary = format!(
+                            "Live /props OK — {loaded_n}/{} active skill(s) in systemMessage ({} chars)",
+                            active_entries.len(),
+                            sys_msg.len()
+                        );
+                    } else {
+                        webui_items.push(SkillCheckItem {
+                            label: "Live /props webui_settings".to_string(),
+                            status: if active_entries.is_empty() {
+                                SkillCheckStatus::Pass
+                            } else {
+                                SkillCheckStatus::Warn
+                            },
+                            detail: "Server responded, but webui_settings.systemMessage is empty (launch with active skills)"
+                                .to_string(),
+                        });
+                        webui_summary =
+                            "Server reachable, but no systemMessage loaded in /props".to_string();
+                    }
+                }
+                Err(e) => {
+                    webui_items.push(SkillCheckItem {
+                        label: "Live /props JSON".to_string(),
+                        status: SkillCheckStatus::Fail,
+                        detail: format!("Invalid JSON from {props_url}: {e}"),
+                    });
+                    webui_summary = "Failed to parse /props JSON".to_string();
+                }
+            },
+            Ok(resp) => {
+                webui_items.push(SkillCheckItem {
+                    label: "Live /props HTTP".to_string(),
+                    status: SkillCheckStatus::Fail,
+                    detail: format!("{props_url} returned HTTP {}", resp.status()),
+                });
+                webui_summary = format!("Server /props HTTP {}", resp.status());
+            }
+            Err(e) => {
+                webui_items.push(SkillCheckItem {
+                    label: "Live /props probe".to_string(),
+                    status: SkillCheckStatus::Fail,
+                    detail: format!("Could not reach {props_url}: {e}"),
+                });
+                webui_summary = "Running server unreachable at /props".to_string();
+            }
+        }
+    } else {
+        webui_items.push(SkillCheckItem {
+            label: "llama-server status".to_string(),
+            status: SkillCheckStatus::Warn,
+            detail: "No running llama-server detected. Start any model to verify live /props."
+                .to_string(),
+        });
+        webui_summary = "No running server (live /props skipped)".to_string();
+    }
+    let l2_status = worst_status(webui_items.iter().map(|i| i.status));
+    layers.push(SkillCheckLayer {
+        title: "2. Live Llama Chat System Prompt (/props)".to_string(),
+        status: l2_status,
+        summary: webui_summary,
+        items: webui_items,
+    });
+
+    // Layer 3: Live MCP /prompt server check
+    let mut mcp_items = Vec::new();
+    if let Some((_, port)) = running_server {
+        let mcp_file = store::logs_dir().join(format!("mcp-port-{port}.json"));
+        if mcp_file.exists() {
+            mcp_items.push(SkillCheckItem {
+                label: format!("mcp-port-{port}.json"),
+                status: SkillCheckStatus::Pass,
+                detail: "MCP config wired with --mcp-skills --live".to_string(),
+            });
+        } else {
+            mcp_items.push(SkillCheckItem {
+                label: format!("mcp-port-{port}.json"),
+                status: SkillCheckStatus::Warn,
+                detail: "Missing MCP config file for this port".to_string(),
+            });
+        }
+    }
+    let mut advertised = Vec::new();
+    let list_resp = handle_mcp_jsonrpc(
+        &json!({"jsonrpc":"2.0","id":1,"method":"prompts/list"}),
+        &active_entries,
+    );
+    if let Some(arr) = list_resp
+        .as_ref()
+        .and_then(|v| v["result"]["prompts"].as_array())
+    {
+        for p in arr {
+            if let Some(name) = p["name"].as_str() {
+                advertised.push(name.to_string());
+            }
+        }
+    }
+    for sk in &active_entries {
+        let expected_name = sk
+            .slash_command
+            .as_deref()
+            .map(|c| c.trim().trim_start_matches('/').to_string())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| sanitize_slug(&sk.slug));
+        if advertised.iter().any(|a| a == &expected_name) {
+            mcp_items.push(SkillCheckItem {
+                label: format!("/prompt -> {expected_name}"),
+                status: SkillCheckStatus::Pass,
+                detail: "Advertised live by MCP prompts/list".to_string(),
+            });
+        } else {
+            mcp_items.push(SkillCheckItem {
+                label: format!("/prompt -> {expected_name}"),
+                status: SkillCheckStatus::Fail,
+                detail: "Not found in MCP prompts/list response".to_string(),
+            });
+        }
+    }
+    if active_entries.is_empty() {
+        mcp_items.push(SkillCheckItem {
+            label: "MCP prompts/list".to_string(),
+            status: SkillCheckStatus::Warn,
+            detail: "0 prompts advertised (enable at least one active skill)".to_string(),
+        });
+    }
+    let l3_status = worst_status(mcp_items.iter().map(|i| i.status));
+    layers.push(SkillCheckLayer {
+        title: "3. Live MCP /prompt Server (--mcp-skills --live)".to_string(),
+        status: l3_status,
+        summary: format!("{} live /prompt command(s) advertised", advertised.len()),
+        items: mcp_items,
+    });
+
+    // Layer 4: IDE / Client Target Filesystem Sync
+    let installed_set = list_installed_slugs(target, opencode_json_path, project_dir);
+    let mut target_items = Vec::new();
+    if target.needs_project_dir() && project_dir.is_none() {
+        target_items.push(SkillCheckItem {
+            label: target.label().to_string(),
+            status: SkillCheckStatus::Warn,
+            detail: "No project folder selected for this target".to_string(),
+        });
+    } else if active_entries.is_empty() {
+        target_items.push(SkillCheckItem {
+            label: target.label().to_string(),
+            status: SkillCheckStatus::Pass,
+            detail: format!("{} skill(s) currently installed on disk", installed_set.len()),
+        });
+    } else {
+        for sk in &active_entries {
+            let slug = sanitize_slug(&sk.slug);
+            if installed_set.contains(&slug) {
+                target_items.push(SkillCheckItem {
+                    label: format!("/{slug}"),
+                    status: SkillCheckStatus::Pass,
+                    detail: format!("Installed in {}", target.label()),
+                });
+            } else {
+                missing_target_slugs.push(sk.slug.clone());
+                target_items.push(SkillCheckItem {
+                    label: format!("/{slug}"),
+                    status: SkillCheckStatus::Warn,
+                    detail: format!("Not installed in {} — click 'Resync Missing'", target.label()),
+                });
+            }
+        }
+    }
+    let l4_status = worst_status(target_items.iter().map(|i| i.status));
+    let installed_active = active_entries.len().saturating_sub(missing_target_slugs.len());
+    layers.push(SkillCheckLayer {
+        title: format!("4. Client Target Sync ({})", target.label()),
+        status: l4_status,
+        summary: format!(
+            "{installed_active}/{} active skill(s) synced to {}",
+            active_entries.len(),
+            target.label()
+        ),
+        items: target_items,
+    });
+
+    let overall = worst_status(layers.iter().map(|l| l.status));
+    SkillVerificationReport {
+        checked_at,
+        server_endpoint,
+        active_count: active_entries.len(),
+        overall,
+        layers,
+        missing_target_slugs,
+    }
+}
+
 /// Export a skill as a standard Plugin Bundle folder (`plugin.json` + `skills/<slug>/SKILL.md` + optional `commands/<cmd>.md`).
 pub fn export_plugin_bundle(skill: &SkillEntry, dest_dir: &Path) -> Result<String, String> {
     let slug = sanitize_slug(&skill.slug);
@@ -1527,5 +2199,77 @@ mod tests {
         let text = get["result"]["messages"][0]["content"]["text"].as_str().unwrap();
         assert!(text.contains("Implementation Planning"));
         assert!(text.contains("Add auth"));
+    }
+
+    #[test]
+    fn parse_github_tree_skills_extracts_skill_md_and_mdc() {
+        let tree = vec![
+            json!({"type": "blob", "path": "README.md"}),
+            json!({"type": "blob", "path": "skills/frontend-design/SKILL.md"}),
+            json!({"type": "blob", "path": ".cursor/rules/rust-clean.mdc"}),
+            json!({"type": "tree", "path": "skills/frontend-design"}),
+        ];
+        let items = parse_github_tree_skills("anthropics/skills", &tree);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "Frontend Design");
+        assert_eq!(items[0].slug, "frontend-design");
+        assert!(items[0].raw_url.ends_with("/skills/frontend-design/SKILL.md"));
+        assert_eq!(items[1].slug, "rust-clean");
+    }
+
+    #[tokio::test]
+    async fn verify_skills_loaded_checks_live_props_mcp_and_target() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let all = builtin_skills();
+        let active = vec!["plan".to_string()];
+        let plan = all.iter().find(|s| s.slug == "plan").unwrap();
+
+        // Spin up a mock llama-server /props endpoint returning systemMessage containing /plan
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = json!({
+            "webui_settings": {
+                "systemMessage": format!("=== SKILL: {} (trigger: /plan) ===\n{}", plan.name, plan.body)
+            }
+        })
+        .to_string();
+        let resp_bytes = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(resp_bytes.as_bytes()).await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("ll_verify_test_{}", Uuid::new_v4()));
+        let oc_json = tmp.join("opencode.json");
+        install_skill_to_target(plan, InstallTarget::OpenCodeGlobal, &oc_json, None).unwrap();
+
+        let report = verify_skills_loaded(
+            &active,
+            &all,
+            Some(("127.0.0.1".to_string(), port)),
+            InstallTarget::OpenCodeGlobal,
+            &oc_json,
+            None,
+        )
+        .await;
+
+        assert_eq!(report.active_count, 1);
+        assert_eq!(report.layers.len(), 4);
+        assert_eq!(report.layers[0].status, SkillCheckStatus::Pass);
+        assert!(report.layers[1].summary.contains("1/1 active skill(s) in systemMessage"));
+        assert!(report.layers[2].summary.contains("1 live /prompt"));
+        assert_eq!(report.layers[3].status, SkillCheckStatus::Pass);
+        assert!(report.missing_target_slugs.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

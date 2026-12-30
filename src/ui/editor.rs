@@ -316,36 +316,82 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             ui.add_space(8.0);
             let p = &mut profile.params;
 
-            // Section 1: Server & Reasoning
-            egui::CollapsingHeader::new(egui::RichText::new("Server & Reasoning").strong())
-                .default_open(true)
-                .show(ui, |ui| {
-                    egui::Grid::new("srv_grid")
-                        .num_columns(4)
-                        .spacing([12.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Alias (--alias):");
-                            changed |= ui
-                                .add_sized([220.0, 22.0], egui::TextEdit::singleline(&mut p.alias))
-                                .changed();
-                            ui.label("Host:");
-                            changed |= ui
-                                .add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut p.host))
-                                .changed();
-                            ui.end_row();
+            // Compute shared strict 4-column widths so all 5 collapsible cards align pixel-for-pixel
+            let card_inner_w = (ui.available_width() - 28.0).max(580.0);
+            let label_w = 156.0;
+            let pair_gap = 20.0;
+            let ctrl_w = ((card_inner_w - label_w * 2.0 - pair_gap - 24.0) / 2.0).clamp(150.0, 260.0);
+            let cols = FormCols {
+                label_w,
+                ctrl_w,
+                pair_gap,
+            };
 
-                            ui.label("Port (--port):");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut p.port).range(1024..=65535))
+            // Section 1: Server & Reasoning (Expanded by default)
+            let srv_summary = format!(
+                ":{}  |  {}  |  {}",
+                p.port,
+                p.reasoning_format.as_str(),
+                if p.jinja { "jinja" } else { "no-jinja" }
+            );
+            draw_section_card(
+                ui,
+                "editor_sec_srv",
+                "Server & Reasoning",
+                &srv_summary,
+                true,
+                |ui| {
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Alias (--alias):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized([w, 22.0], egui::TextEdit::singleline(&mut p.alias))
                                 .changed();
-                            ui.label("Parallel Slots (-np):");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut p.parallel_slots).range(1..=16))
+                        },
+                        "Host:",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized([w, 22.0], egui::TextEdit::singleline(&mut p.host))
                                 .changed();
-                            ui.end_row();
-
-                            ui.label("Reasoning Format:");
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Port (--port):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w.min(110.0), 22.0],
+                                    egui::DragValue::new(&mut p.port).range(1024..=65535),
+                                )
+                                .changed();
+                        },
+                        "Parallel Slots (-np):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w.min(110.0), 22.0],
+                                    egui::DragValue::new(&mut p.parallel_slots).range(1..=16),
+                                )
+                                .changed();
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Reasoning Format:",
+                        |ui, w, p, ch| {
                             egui::ComboBox::from_id_salt("reasoning_fmt")
+                                .width(w)
                                 .selected_text(p.reasoning_format.as_str())
                                 .show_ui(ui, |ui| {
                                     for fmt in ReasoningFormat::ALL {
@@ -357,450 +403,632 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                                             )
                                             .changed()
                                         {
-                                            changed = true;
+                                            *ch = true;
                                         }
                                     }
                                 });
-                            ui.label("Tool Calling (--jinja):");
-                            changed |= ui.checkbox(&mut p.jinja, "Enabled").changed();
-                            ui.end_row();
-
-                            ui.label("Reasoning Budget:");
+                        },
+                        "Tool Calling (--jinja):",
+                        |ui, _w, p, ch| {
+                            *ch |= ui.checkbox(&mut p.jinja, "Enabled").changed();
+                        },
+                    );
+                    let right_lbl = if p.reasoning_budget.is_some() {
+                        "Max Think Tokens:"
+                    } else {
+                        "OpenCode Output:"
+                    };
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Reasoning Budget:",
+                        |ui, _w, p, ch| {
                             let mut has_budget = p.reasoning_budget.is_some();
                             if ui.checkbox(&mut has_budget, "Cap thinking tokens").changed() {
                                 p.reasoning_budget = if has_budget { Some(512) } else { None };
-                                changed = true;
+                                *ch = true;
                             }
+                        },
+                        right_lbl,
+                        |ui, w, p, ch| {
                             if let Some(ref mut b) = p.reasoning_budget {
-                                ui.label("Max Think Tokens:");
-                                changed |= ui
-                                    .add(egui::DragValue::new(b).range(0..=16384).speed(32))
+                                *ch |= ui
+                                    .add_sized(
+                                        [w.min(110.0), 22.0],
+                                        egui::DragValue::new(b).range(0..=16384).speed(32),
+                                    )
                                     .changed();
                             } else {
-                                ui.label("OpenCode Output:");
-                                changed |= ui
-                                    .add(
+                                *ch |= ui
+                                    .add_sized(
+                                        [w.min(110.0), 22.0],
                                         egui::DragValue::new(&mut p.opencode_output_limit)
                                             .range(1024..=65536)
                                             .speed(1024),
                                     )
                                     .changed();
                             }
-                            ui.end_row();
-
-                            if p.reasoning_budget.is_some() {
-                                ui.label("OpenCode Output:");
-                                changed |= ui
-                                    .add(
+                        },
+                    );
+                    if p.reasoning_budget.is_some() {
+                        draw_form_row(
+                            ui,
+                            cols,
+                            p,
+                            &mut changed,
+                            "OpenCode Output:",
+                            |ui, w, p, ch| {
+                                *ch |= ui
+                                    .add_sized(
+                                        [w.min(110.0), 22.0],
                                         egui::DragValue::new(&mut p.opencode_output_limit)
                                             .range(1024..=65536)
                                             .speed(1024),
                                     )
                                     .changed();
-                                ui.end_row();
-                            }
-                        });
-                });
+                            },
+                            "",
+                            |_, _, _, _| {},
+                        );
+                    }
+                },
+            );
 
             ui.add_space(6.0);
 
-            // Section 2: Hardware, Context & KV Cache
-            egui::CollapsingHeader::new(
-                egui::RichText::new("Hardware, Context & KV Cache").strong(),
-            )
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::Grid::new("hw_grid")
-                    .num_columns(4)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("GPU Layers (-ngl):");
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut p.gpu_layers).range(0..=999))
-                            .changed();
-                        ui.label("Flash Attention (-fa):");
-                        egui::ComboBox::from_id_salt("fa_combo")
-                            .selected_text(p.flash_attn.as_str())
-                            .show_ui(ui, |ui| {
-                                for v in FlashAttn::ALL {
-                                    if ui
-                                        .selectable_value(&mut p.flash_attn, v, v.as_str())
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Context Length (-c):");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut p.context_size)
-                                        .range(2048..=262144)
-                                        .speed(1024),
+            // Section 2: Hardware, Context & KV Cache (Expanded by default)
+            let hw_summary = format!(
+                "ngl {}  |  {}K ctx  |  {}/{}  |  -fa {}",
+                p.gpu_layers,
+                p.context_size / 1024,
+                p.cache_type_k.as_str(),
+                p.cache_type_v.as_str(),
+                p.flash_attn.as_str()
+            );
+            draw_section_card(
+                ui,
+                "editor_sec_hw",
+                "Hardware, Context & KV Cache",
+                &hw_summary,
+                true,
+                |ui| {
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "GPU Layers (-ngl):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w.min(110.0), 22.0],
+                                    egui::DragValue::new(&mut p.gpu_layers).range(0..=999),
                                 )
                                 .changed();
-                            for (lbl, val) in [
-                                ("16K", 16384),
-                                ("32K", 32768),
-                                ("48K", 49152),
-                                ("64K", 65536),
-                            ] {
-                                if ui.small_button(lbl).clicked() {
-                                    p.context_size = val;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.label("Cache Reuse:");
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut p.cache_reuse)
-                                    .range(0..=8192)
-                                    .speed(64),
-                            )
-                            .on_hover_text("--cache-reuse N (0 = off; 256 recommended for OpenCode)")
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("K Cache (-ctk):");
-                        egui::ComboBox::from_id_salt("ctk_combo")
-                            .selected_text(p.cache_type_k.as_str())
-                            .show_ui(ui, |ui| {
-                                for v in KvCacheType::ALL {
-                                    if ui
-                                        .selectable_value(&mut p.cache_type_k, v, v.as_str())
-                                        .changed()
-                                    {
-                                        changed = true;
+                        },
+                        "Flash Attention (-fa):",
+                        |ui, w, p, ch| {
+                            egui::ComboBox::from_id_salt("fa_combo")
+                                .width(w)
+                                .selected_text(p.flash_attn.as_str())
+                                .show_ui(ui, |ui| {
+                                    for v in FlashAttn::ALL {
+                                        if ui
+                                            .selectable_value(&mut p.flash_attn, v, v.as_str())
+                                            .changed()
+                                        {
+                                            *ch = true;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Context Length (-c):",
+                        |ui, _w, p, ch| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                *ch |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut p.context_size)
+                                            .range(2048..=262144)
+                                            .speed(1024),
+                                    )
+                                    .changed();
+                                for (lbl, val) in [
+                                    ("16K", 16384),
+                                    ("32K", 32768),
+                                    ("48K", 49152),
+                                    ("64K", 65536),
+                                ] {
+                                    if ui.small_button(lbl).clicked() {
+                                        p.context_size = val;
+                                        *ch = true;
                                     }
                                 }
                             });
-                        ui.label("V Cache (-ctv):");
-                        egui::ComboBox::from_id_salt("ctv_combo")
-                            .selected_text(p.cache_type_v.as_str())
-                            .show_ui(ui, |ui| {
-                                for v in KvCacheType::ALL {
-                                    if ui
-                                        .selectable_value(&mut p.cache_type_v, v, v.as_str())
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Batch (-b):");
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut p.batch_size)
-                                    .range(128..=8192)
-                                    .speed(128),
-                            )
-                            .changed();
-                        ui.label("uBatch (-ub):");
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut p.ubatch_size)
-                                    .range(128..=4096)
-                                    .speed(128),
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Memory Flags:");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .checkbox(&mut p.fit_mode, "-fit on")
-                                .on_hover_text("Auto-fit context & offload to device VRAM")
+                        },
+                        "Cache Reuse:",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w.min(110.0), 22.0],
+                                    egui::DragValue::new(&mut p.cache_reuse)
+                                        .range(0..=8192)
+                                        .speed(64),
+                                )
+                                .on_hover_text("--cache-reuse N (0 = off; 256 recommended for OpenCode)")
                                 .changed();
-                            changed |= ui.checkbox(&mut p.no_mmap, "--no-mmap").changed();
-                            changed |= ui.checkbox(&mut p.mlock, "--mlock").changed();
-                        });
-                        ui.label("CPU Threads (-t / -tb):");
-                        ui.horizontal(|ui| {
-                            let mut t_val = p.threads.unwrap_or(0);
-                            if ui
-                                .add(egui::DragValue::new(&mut t_val).range(0..=256))
-                                .on_hover_text("0 = auto")
-                                .changed()
-                            {
-                                p.threads = if t_val > 0 { Some(t_val) } else { None };
-                                changed = true;
-                            }
-                            ui.weak("/");
-                            let mut tb_val = p.threads_batch.unwrap_or(0);
-                            if ui
-                                .add(egui::DragValue::new(&mut tb_val).range(0..=256))
-                                .on_hover_text("Batch threads (0 = same as -t)")
-                                .changed()
-                            {
-                                p.threads_batch = if tb_val > 0 { Some(tb_val) } else { None };
-                                changed = true;
-                            }
-                        });
-                        ui.end_row();
-                    });
-            });
-
-            ui.add_space(6.0);
-
-            // Section 3: MoE Offload, Multi-GPU & Multimodal
-            egui::CollapsingHeader::new(
-                egui::RichText::new("MoE Offload, Multi-GPU & Multimodal").strong(),
-            )
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::Grid::new("adv_hw_grid")
-                    .num_columns(4)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("MoE CPU Layers (-ncmoe):");
-                        let mut ncmoe = p.n_cpu_moe.unwrap_or(0);
-                        if ui
-                            .add(egui::DragValue::new(&mut ncmoe).range(0..=256))
-                            .on_hover_text("Keep first N MoE expert layers in CPU RAM (0 = disabled)")
-                            .changed()
-                        {
-                            p.n_cpu_moe = if ncmoe > 0 { Some(ncmoe) } else { None };
-                            changed = true;
-                        }
-                        ui.label("Override Tensor (-ot):");
-                        changed |= ui
-                            .add_sized(
-                                [200.0, 22.0],
-                                egui::TextEdit::singleline(&mut p.override_tensor)
-                                    .hint_text(".ffn_.*_exps.=CPU"),
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Devices (-dev):");
-                        changed |= ui
-                            .add_sized(
-                                [160.0, 22.0],
-                                egui::TextEdit::singleline(&mut p.devices)
-                                    .hint_text("e.g. CUDA0,CUDA1"),
-                            )
-                            .changed();
-                        ui.label("Split Mode (-sm):");
-                        let cur_sm = p
-                            .split_mode
-                            .map(|s| s.as_str())
-                            .unwrap_or("default");
-                        egui::ComboBox::from_id_salt("sm_combo")
-                            .selected_text(cur_sm)
-                            .show_ui(ui, |ui| {
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "K Cache (-ctk):",
+                        |ui, w, p, ch| {
+                            egui::ComboBox::from_id_salt("ctk_combo")
+                                .width(w)
+                                .selected_text(p.cache_type_k.as_str())
+                                .show_ui(ui, |ui| {
+                                    for v in KvCacheType::ALL {
+                                        if ui
+                                            .selectable_value(&mut p.cache_type_k, v, v.as_str())
+                                            .changed()
+                                        {
+                                            *ch = true;
+                                        }
+                                    }
+                                });
+                        },
+                        "V Cache (-ctv):",
+                        |ui, w, p, ch| {
+                            egui::ComboBox::from_id_salt("ctv_combo")
+                                .width(w)
+                                .selected_text(p.cache_type_v.as_str())
+                                .show_ui(ui, |ui| {
+                                    for v in KvCacheType::ALL {
+                                        if ui
+                                            .selectable_value(&mut p.cache_type_v, v, v.as_str())
+                                            .changed()
+                                        {
+                                            *ch = true;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Batch (-b):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w.min(110.0), 22.0],
+                                    egui::DragValue::new(&mut p.batch_size)
+                                        .range(128..=8192)
+                                        .speed(128),
+                                )
+                                .changed();
+                        },
+                        "uBatch (-ub):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w.min(110.0), 22.0],
+                                    egui::DragValue::new(&mut p.ubatch_size)
+                                        .range(128..=4096)
+                                        .speed(128),
+                                )
+                                .changed();
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Memory Flags:",
+                        |ui, _w, p, ch| {
+                            ui.horizontal(|ui| {
+                                *ch |= ui
+                                    .checkbox(&mut p.fit_mode, "-fit on")
+                                    .on_hover_text("Auto-fit context & offload to device VRAM")
+                                    .changed();
+                                *ch |= ui.checkbox(&mut p.no_mmap, "--no-mmap").changed();
+                                *ch |= ui.checkbox(&mut p.mlock, "--mlock").changed();
+                            });
+                        },
+                        "CPU Threads (-t / -tb):",
+                        |ui, _w, p, ch| {
+                            ui.horizontal(|ui| {
+                                let mut t_val = p.threads.unwrap_or(0);
                                 if ui
-                                    .selectable_value(&mut p.split_mode, None, "default")
+                                    .add(egui::DragValue::new(&mut t_val).range(0..=256))
+                                    .on_hover_text("0 = auto")
                                     .changed()
                                 {
-                                    changed = true;
+                                    p.threads = if t_val > 0 { Some(t_val) } else { None };
+                                    *ch = true;
                                 }
-                                for sm in SplitMode::ALL {
-                                    if ui
-                                        .selectable_value(
-                                            &mut p.split_mode,
-                                            Some(sm),
-                                            sm.as_str(),
-                                        )
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
+                                ui.weak("/");
+                                let mut tb_val = p.threads_batch.unwrap_or(0);
+                                if ui
+                                    .add(egui::DragValue::new(&mut tb_val).range(0..=256))
+                                    .on_hover_text("Batch threads (0 = same as -t)")
+                                    .changed()
+                                {
+                                    p.threads_batch = if tb_val > 0 { Some(tb_val) } else { None };
+                                    *ch = true;
                                 }
                             });
-                        ui.end_row();
-
-                        ui.label("Tensor Split (-ts):");
-                        changed |= ui
-                            .add_sized(
-                                [160.0, 22.0],
-                                egui::TextEdit::singleline(&mut p.tensor_split)
-                                    .hint_text("e.g. 1,1"),
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("MMProj (-mm):");
-                        let mut mm_str = p
-                            .mmproj_path
-                            .as_ref()
-                            .map(|m| m.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        if ui
-                            .add_sized(
-                                [260.0, 22.0],
-                                egui::TextEdit::singleline(&mut mm_str)
-                                    .hint_text("Optional vision projector .gguf"),
-                            )
-                            .changed()
-                        {
-                            p.mmproj_path = if mm_str.trim().is_empty() {
-                                None
-                            } else {
-                                Some(PathBuf::from(mm_str.trim()))
-                            };
-                            changed = true;
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Browse").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("GGUF", &["gguf"])
-                                    .pick_file()
-                                {
-                                    p.mmproj_path = Some(path);
-                                    changed = true;
-                                }
-                            }
-                            if p.mmproj_path.is_some() && ui.small_button("Clear").clicked() {
-                                p.mmproj_path = None;
-                                changed = true;
-                            }
-                        });
-                        ui.end_row();
-                    });
-            });
+                        },
+                    );
+                },
+            );
 
             ui.add_space(6.0);
 
-            // Section 4: Speculative Decoding
-            egui::CollapsingHeader::new(
-                egui::RichText::new("Speculative Decoding (MTP / Draft / N-gram)").strong(),
-            )
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::Grid::new("spec_grid")
-                    .num_columns(4)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Spec Type:");
-                        egui::ComboBox::from_id_salt("spec_combo")
-                            .selected_text(p.spec_type.as_str())
-                            .show_ui(ui, |ui| {
-                                for v in SpecType::ALL {
-                                    if ui
-                                        .selectable_value(&mut p.spec_type, v, v.as_str())
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        ui.label("Draft n-max:");
-                        changed |= ui
-                            .add_enabled(
-                                p.spec_type.uses_draft_n_max(),
-                                egui::Slider::new(&mut p.spec_draft_n_max, 1..=12),
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        if p.spec_type.uses_external_draft() {
-                            ui.label("Draft Model (-md):");
-                            let mut dm_str = p
-                                .draft_model_path
-                                .as_ref()
-                                .map(|m| m.to_string_lossy().to_string())
-                                .unwrap_or_default();
+            // Section 3: MoE Offload, Multi-GPU & Multimodal (Collapsed by default)
+            let moe_summary = format!(
+                "ncmoe {}  |  {}  |  {}",
+                p.n_cpu_moe.unwrap_or(0),
+                p.split_mode.map(|s| s.as_str()).unwrap_or("default"),
+                if p.mmproj_path.is_some() {
+                    "mmproj attached"
+                } else {
+                    "no mmproj"
+                }
+            );
+            draw_section_card(
+                ui,
+                "editor_sec_moe",
+                "MoE Offload, Multi-GPU & Multimodal",
+                &moe_summary,
+                false,
+                |ui| {
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "MoE CPU Layers (-ncmoe):",
+                        |ui, w, p, ch| {
+                            let mut ncmoe = p.n_cpu_moe.unwrap_or(0);
                             if ui
                                 .add_sized(
-                                    [240.0, 22.0],
-                                    egui::TextEdit::singleline(&mut dm_str)
-                                        .hint_text("Draft .gguf file"),
+                                    [w.min(110.0), 22.0],
+                                    egui::DragValue::new(&mut ncmoe).range(0..=256),
+                                )
+                                .on_hover_text(
+                                    "Keep first N MoE expert layers in CPU RAM (0 = disabled)",
                                 )
                                 .changed()
                             {
-                                p.draft_model_path = if dm_str.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(PathBuf::from(dm_str.trim()))
-                                };
-                                changed = true;
+                                p.n_cpu_moe = if ncmoe > 0 { Some(ncmoe) } else { None };
+                                *ch = true;
                             }
+                        },
+                        "Override Tensor (-ot):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w, 22.0],
+                                    egui::TextEdit::singleline(&mut p.override_tensor)
+                                        .hint_text(".ffn_.*_exps.=CPU"),
+                                )
+                                .changed();
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Devices (-dev):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w, 22.0],
+                                    egui::TextEdit::singleline(&mut p.devices)
+                                        .hint_text("e.g. CUDA0,CUDA1"),
+                                )
+                                .changed();
+                        },
+                        "Split Mode (-sm):",
+                        |ui, w, p, ch| {
+                            let cur_sm = p.split_mode.map(|s| s.as_str()).unwrap_or("default");
+                            egui::ComboBox::from_id_salt("sm_combo")
+                                .width(w)
+                                .selected_text(cur_sm)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(&mut p.split_mode, None, "default")
+                                        .changed()
+                                    {
+                                        *ch = true;
+                                    }
+                                    for sm in SplitMode::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut p.split_mode,
+                                                Some(sm),
+                                                sm.as_str(),
+                                            )
+                                            .changed()
+                                        {
+                                            *ch = true;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Tensor Split (-ts):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w, 22.0],
+                                    egui::TextEdit::singleline(&mut p.tensor_split)
+                                        .hint_text("e.g. 1,1"),
+                                )
+                                .changed();
+                        },
+                        "MMProj (-mm):",
+                        |ui, w, p, ch| {
                             ui.horizontal(|ui| {
+                                let mut mm_str = p
+                                    .mmproj_path
+                                    .as_ref()
+                                    .map(|m| m.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                let btn_space = if p.mmproj_path.is_some() { 104.0 } else { 58.0 };
+                                if ui
+                                    .add_sized(
+                                        [(w - btn_space).max(90.0), 22.0],
+                                        egui::TextEdit::singleline(&mut mm_str)
+                                            .hint_text("Optional vision .gguf"),
+                                    )
+                                    .changed()
+                                {
+                                    p.mmproj_path = if mm_str.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(PathBuf::from(mm_str.trim()))
+                                    };
+                                    *ch = true;
+                                }
                                 if ui.small_button("Browse").clicked() {
                                     if let Some(path) = rfd::FileDialog::new()
                                         .add_filter("GGUF", &["gguf"])
                                         .pick_file()
                                     {
-                                        p.draft_model_path = Some(path);
-                                        changed = true;
+                                        p.mmproj_path = Some(path);
+                                        *ch = true;
                                     }
                                 }
-                                if p.draft_model_path.is_some()
-                                    && ui.small_button("Clear").clicked()
-                                {
-                                    p.draft_model_path = None;
-                                    changed = true;
+                                if p.mmproj_path.is_some() && ui.small_button("Clear").clicked() {
+                                    p.mmproj_path = None;
+                                    *ch = true;
                                 }
                             });
-                            ui.horizontal(|ui| {
-                                ui.label("-ngld:");
-                                let mut ngld = p.draft_gpu_layers.unwrap_or(99);
-                                if ui
-                                    .add(egui::DragValue::new(&mut ngld).range(0..=999))
-                                    .changed()
-                                {
-                                    p.draft_gpu_layers = Some(ngld);
-                                    changed = true;
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-            });
+                        },
+                    );
+                },
+            );
 
             ui.add_space(6.0);
 
-            // Section 5: Sampling Defaults
-            egui::CollapsingHeader::new(egui::RichText::new("Sampling Defaults").strong())
-                .default_open(true)
-                .show(ui, |ui| {
-                    egui::Grid::new("samp_grid")
-                        .num_columns(4)
-                        .spacing([12.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Temperature:");
-                            changed |= ui
+            // Section 4: Speculative Decoding (Collapsed by default)
+            let spec_summary = if p.spec_type.uses_draft_n_max() {
+                format!("{}  |  n-max {}", p.spec_type.as_str(), p.spec_draft_n_max)
+            } else {
+                p.spec_type.as_str().to_string()
+            };
+            draw_section_card(
+                ui,
+                "editor_sec_spec",
+                "Speculative Decoding (MTP / Draft / N-gram)",
+                &spec_summary,
+                false,
+                |ui| {
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Spec Type:",
+                        |ui, w, p, ch| {
+                            egui::ComboBox::from_id_salt("spec_combo")
+                                .width(w)
+                                .selected_text(p.spec_type.as_str())
+                                .show_ui(ui, |ui| {
+                                    for v in SpecType::ALL {
+                                        if ui
+                                            .selectable_value(&mut p.spec_type, v, v.as_str())
+                                            .changed()
+                                        {
+                                            *ch = true;
+                                        }
+                                    }
+                                });
+                        },
+                        "Draft n-max:",
+                        |ui, w, p, ch| {
+                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                            *ch |= ui
+                                .add_enabled(
+                                    p.spec_type.uses_draft_n_max(),
+                                    egui::Slider::new(&mut p.spec_draft_n_max, 1..=12),
+                                )
+                                .changed();
+                        },
+                    );
+                    if p.spec_type.uses_external_draft() {
+                        draw_form_row(
+                            ui,
+                            cols,
+                            p,
+                            &mut changed,
+                            "Draft Model (-md):",
+                            |ui, w, p, ch| {
+                                ui.horizontal(|ui| {
+                                    let mut dm_str = p
+                                        .draft_model_path
+                                        .as_ref()
+                                        .map(|m| m.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    let btn_space =
+                                        if p.draft_model_path.is_some() { 104.0 } else { 58.0 };
+                                    if ui
+                                        .add_sized(
+                                            [(w - btn_space).max(90.0), 22.0],
+                                            egui::TextEdit::singleline(&mut dm_str)
+                                                .hint_text("Draft .gguf file"),
+                                        )
+                                        .changed()
+                                    {
+                                        p.draft_model_path = if dm_str.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(PathBuf::from(dm_str.trim()))
+                                        };
+                                        *ch = true;
+                                    }
+                                    if ui.small_button("Browse").clicked() {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .add_filter("GGUF", &["gguf"])
+                                            .pick_file()
+                                        {
+                                            p.draft_model_path = Some(path);
+                                            *ch = true;
+                                        }
+                                    }
+                                    if p.draft_model_path.is_some()
+                                        && ui.small_button("Clear").clicked()
+                                    {
+                                        p.draft_model_path = None;
+                                        *ch = true;
+                                    }
+                                });
+                            },
+                            "Draft GPU Layers (-ngld):",
+                            |ui, w, p, ch| {
+                                let mut ngld = p.draft_gpu_layers.unwrap_or(99);
+                                if ui
+                                    .add_sized(
+                                        [w.min(110.0), 22.0],
+                                        egui::DragValue::new(&mut ngld).range(0..=999),
+                                    )
+                                    .changed()
+                                {
+                                    p.draft_gpu_layers = Some(ngld);
+                                    *ch = true;
+                                }
+                            },
+                        );
+                    }
+                },
+            );
+
+            ui.add_space(6.0);
+
+            // Section 5: Sampling Defaults (Collapsed by default)
+            let samp_summary = format!(
+                "temp {:.2}  |  top_p {:.2}  |  top_k {}  |  min_p {:.2}",
+                p.temp, p.top_p, p.top_k, p.min_p
+            );
+            draw_section_card(
+                ui,
+                "editor_sec_samp",
+                "Sampling Defaults",
+                &samp_summary,
+                false,
+                |ui| {
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Temperature:",
+                        |ui, w, p, ch| {
+                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                            *ch |= ui
                                 .add(egui::Slider::new(&mut p.temp, 0.0..=2.0).fixed_decimals(2))
                                 .changed();
-                            ui.label("Top-P:");
-                            changed |= ui
+                        },
+                        "Top-P:",
+                        |ui, w, p, ch| {
+                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                            *ch |= ui
                                 .add(egui::Slider::new(&mut p.top_p, 0.05..=1.0).fixed_decimals(2))
                                 .changed();
-                            ui.end_row();
-
-                            ui.label("Top-K:");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut p.top_k).range(0..=200))
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Top-K:",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w.min(110.0), 22.0],
+                                    egui::DragValue::new(&mut p.top_k).range(0..=200),
+                                )
                                 .changed();
-                            ui.label("Min-P:");
-                            changed |= ui
+                        },
+                        "Min-P:",
+                        |ui, w, p, ch| {
+                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                            *ch |= ui
                                 .add(egui::Slider::new(&mut p.min_p, 0.0..=0.5).fixed_decimals(2))
                                 .changed();
-                            ui.end_row();
-
-                            ui.label("Repeat Penalty:");
-                            changed |= ui
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Repeat Penalty:",
+                        |ui, w, p, ch| {
+                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                            *ch |= ui
                                 .add(
                                     egui::Slider::new(&mut p.repeat_penalty, 0.9..=1.5)
                                         .fixed_decimals(2),
                                 )
                                 .changed();
-                            ui.label("Presence Penalty:");
-                            changed |= ui
+                        },
+                        "Presence Penalty:",
+                        |ui, w, p, ch| {
+                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                            *ch |= ui
                                 .add(
                                     egui::Slider::new(&mut p.presence_penalty, 0.0..=1.5)
                                         .fixed_decimals(2),
                                 )
                                 .changed();
-                            ui.end_row();
-                        });
-                });
+                        },
+                    );
+                },
+            );
 
             ui.add_space(6.0);
 
@@ -836,4 +1064,183 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
     if let Some(msg) = auto_toast {
         app.set_toast(msg);
     }
+}
+
+#[derive(Clone, Copy)]
+struct FormCols {
+    label_w: f32,
+    ctrl_w: f32,
+    pair_gap: f32,
+}
+
+/// Visual Studio 2026 framed collapsible card with a full-width clickable header bar,
+/// vector chevron, and live right-aligned summary pill.
+pub fn draw_section_card(
+    ui: &mut egui::Ui,
+    id_str: &str,
+    title: &str,
+    summary: &str,
+    default_open: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let state_id = ui.make_persistent_id(id_str);
+    let mut is_open = ui
+        .ctx()
+        .data_mut(|d| *d.get_temp_mut_or(state_id, default_open));
+
+    egui::Frame::new()
+        .fill(theme::VS_SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::VS_BORDER))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            // Full-width clickable header bar (#2A2A2C)
+            let header_h = 30.0;
+            let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), header_h),
+                egui::Sense::click(),
+            );
+            let hdr_bg = if hdr_resp.hovered() {
+                theme::VS_WIDGET_HOVER
+            } else {
+                theme::VS_SURFACE_ACTIVE
+            };
+            let corner = if is_open {
+                egui::CornerRadius {
+                    nw: 5,
+                    ne: 5,
+                    sw: 0,
+                    se: 0,
+                }
+            } else {
+                egui::CornerRadius::same(5)
+            };
+            let p = ui.painter();
+            p.rect_filled(hdr_rect, corner, hdr_bg);
+
+            // Crisp vector chevron
+            let cx = hdr_rect.left() + 14.0;
+            let cy = hdr_rect.center().y;
+            let chev_col = theme::TEXT_SECONDARY;
+            if is_open {
+                p.line_segment(
+                    [egui::pos2(cx - 4.0, cy - 2.0), egui::pos2(cx, cy + 2.5)],
+                    egui::Stroke::new(1.5, chev_col),
+                );
+                p.line_segment(
+                    [egui::pos2(cx, cy + 2.5), egui::pos2(cx + 4.0, cy - 2.0)],
+                    egui::Stroke::new(1.5, chev_col),
+                );
+            } else {
+                p.line_segment(
+                    [egui::pos2(cx - 2.0, cy - 4.0), egui::pos2(cx + 2.5, cy)],
+                    egui::Stroke::new(1.5, chev_col),
+                );
+                p.line_segment(
+                    [egui::pos2(cx + 2.5, cy), egui::pos2(cx - 2.0, cy + 4.0)],
+                    egui::Stroke::new(1.5, chev_col),
+                );
+            }
+
+            // Title text
+            p.text(
+                egui::pos2(hdr_rect.left() + 26.0, cy),
+                egui::Align2::LEFT_CENTER,
+                title,
+                egui::FontId::proportional(12.5),
+                theme::TEXT_PRIMARY,
+            );
+
+            // Right-aligned live summary text
+            p.text(
+                egui::pos2(hdr_rect.right() - 12.0, cy),
+                egui::Align2::RIGHT_CENTER,
+                summary,
+                egui::FontId::proportional(11.0),
+                theme::TEXT_SECONDARY,
+            );
+
+            if hdr_resp.clicked() {
+                is_open = !is_open;
+                ui.ctx().data_mut(|d| d.insert_temp(state_id, is_open));
+            }
+
+            if is_open {
+                let (sep_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(sep_rect, 0.0, theme::VS_BORDER);
+
+                egui::Frame::new()
+                    .fill(theme::VS_SURFACE)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        body(ui);
+                    });
+            }
+        });
+}
+
+/// Strictly aligned 4-column unstriped form row (fixed label_w + ctrl_w per pair).
+#[allow(clippy::too_many_arguments)]
+fn draw_form_row(
+    ui: &mut egui::Ui,
+    cols: FormCols,
+    params: &mut crate::model::ServerParams,
+    changed: &mut bool,
+    left_label: &str,
+    left_ctrl: impl FnOnce(&mut egui::Ui, f32, &mut crate::model::ServerParams, &mut bool),
+    right_label: &str,
+    right_ctrl: impl FnOnce(&mut egui::Ui, f32, &mut crate::model::ServerParams, &mut bool),
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(cols.label_w, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(cols.label_w, 22.0));
+                ui.set_max_size(egui::vec2(cols.label_w, 22.0));
+                ui.label(egui::RichText::new(left_label).color(theme::TEXT_SECONDARY));
+            },
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(cols.ctrl_w, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(cols.ctrl_w, 22.0));
+                ui.set_max_size(egui::vec2(cols.ctrl_w, 22.0));
+                left_ctrl(ui, cols.ctrl_w, params, changed);
+            },
+        );
+
+        ui.add_space(cols.pair_gap);
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(cols.label_w, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(cols.label_w, 22.0));
+                ui.set_max_size(egui::vec2(cols.label_w, 22.0));
+                if !right_label.is_empty() {
+                    ui.label(egui::RichText::new(right_label).color(theme::TEXT_SECONDARY));
+                }
+            },
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(cols.ctrl_w, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(cols.ctrl_w, 22.0));
+                ui.set_max_size(egui::vec2(cols.ctrl_w, 22.0));
+                right_ctrl(ui, cols.ctrl_w, params, changed);
+            },
+        );
+    });
 }

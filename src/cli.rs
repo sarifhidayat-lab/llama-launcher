@@ -453,6 +453,7 @@ mod tests {
             openwebui_url: "http://127.0.0.1:3000".to_string(),
             openwebui_api_key: String::new(),
             hf_token: String::new(),
+            hf_parallel_connections: 4,
             active_skills: Vec::new(),
             default_launch_mode: LaunchMode::Detached,
             models: vec![m],

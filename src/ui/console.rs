@@ -58,6 +58,7 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
     let webui_url = format!("http://{connect_host}:{}/", rec.port);
 
     let mut stop_clicked = false;
+    let mut check_skills_clicked = false;
     let mut open_webui_err: Option<String> = None;
     ui.horizontal_wrapped(|ui| {
         let (st_text, st_color) = match status {
@@ -104,6 +105,13 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 open_webui_err = Some(e);
             }
         }
+        if ui
+            .button(egui::RichText::new("Check Skills").color(theme::ACCENT_CYAN))
+            .on_hover_text("Verify active skills are loaded in this server's /props, MCP /prompt, and IDE target")
+            .clicked()
+        {
+            check_skills_clicked = true;
+        }
         ui.separator();
         if ui
             .button(egui::RichText::new("Stop").color(theme::ACCENT_RED))
@@ -144,6 +152,9 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             });
     });
 
+    if check_skills_clicked {
+        app.trigger_skill_check(Some(port));
+    }
     if stop_clicked {
         app.send_cmd(AppCommand::Stop { port });
     }

@@ -2,7 +2,7 @@ use crate::model::{LaunchProfile, ModelEntry};
 use crate::opencode;
 use crate::server::InstanceStatus;
 use crate::store;
-use crate::ui::{theme, LlamaLauncherApp};
+use crate::ui::{theme, LlamaLauncherApp, WorkspaceView};
 use eframe::egui;
 use std::fs;
 
@@ -10,8 +10,8 @@ pub fn draw_sidebar(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.heading("Models");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("+ HF").on_hover_text("Pull a GGUF model from Hugging Face").clicked() {
-                app.hf_modal_open = true;
+            if ui.small_button("+ HF").on_hover_text("Browse & download GGUF models from Hugging Face Catalog").clicked() {
+                app.active_view = WorkspaceView::Catalog;
             }
             if ui.small_button("Scan").on_hover_text("Scan models folder for .gguf files").clicked() {
                 let dir = app.config.models_dir.clone();
