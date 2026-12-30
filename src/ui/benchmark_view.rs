@@ -55,7 +55,119 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
     }
 
     // Sweep Configuration Matrix
+    let gguf_meta = app.get_gguf_metadata(&gguf_path).as_ref().ok().cloned();
+    let supports_mtp = gguf_meta.as_ref().map_or(true, |m| m.supports_mtp());
+    let is_moe = gguf_meta.as_ref().is_some_and(|m| m.is_moe());
+    let detected_bench = crate::hardware::find_sibling_llama_bench(
+        &app.config.llama_server_path,
+        app.config.llama_bench_path.as_deref(),
+    );
+    let host_spec = crate::hf::HostSpec {
+        vram_mib: crate::hardware::aggregate_gpu_vram(&app.gpus)
+            .map(|g| g.total_mib)
+            .unwrap_or(0),
+        ram_mib: app.ram.as_ref().map(|r| r.total_mib).unwrap_or(0),
+    };
+    let resolved_rt = crate::magnitude::resolve_runtime_backend(
+        base_params.runtime,
+        base_params.server_mode,
+        gguf_meta.as_ref(),
+        &model_name,
+        app.config.models[model_idx].size_bytes,
+        host_spec,
+        &app.mag_caps,
+    );
+    let is_mag_bench = resolved_rt.backend == crate::model::RuntimeBackend::Magnitude;
+
     theme::glass_card().show(ui, |ui| {
+        if is_mag_bench {
+            ui.horizontal(|ui| {
+                ui.colored_label(theme::ACCENT_CYAN, "Magnitude CLI Benchmark");
+                ui.weak("— streaming OpenAI sweep (:10100/inference/v1) with per-run cache nonce");
+                let mag_count = app.bench.mag_grid.expand(&base_params).len();
+                ui.weak(format!("({mag_count} configs)"));
+            });
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!app.bench.running, |ui| {
+                egui::Grid::new("mag_bench_grid")
+                    .num_columns(5)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Context:");
+                        ui.checkbox(&mut app.bench.mag_grid.ctx_32k, "32K");
+                        ui.checkbox(&mut app.bench.mag_grid.ctx_64k, "64K");
+                        ui.checkbox(&mut app.bench.mag_grid.ctx_128k, "128K");
+                        ui.label("");
+                        ui.end_row();
+
+                        ui.label("Drafter:");
+                        ui.checkbox(&mut app.bench.mag_grid.drafter_auto, "auto");
+                        ui.checkbox(&mut app.bench.mag_grid.drafter_none, "none");
+                        ui.checkbox(
+                            &mut app.bench.mag_grid.compare_llama_baseline,
+                            "Compare vs llama-server baseline",
+                        )
+                        .on_hover_text("Opt-in: also benchmark llama-server if unchecked it runs Magnitude configs only.");
+                        ui.label("");
+                        ui.end_row();
+                    });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if app.bench.running {
+                    if ui
+                        .button(egui::RichText::new("Cancel Benchmark").color(theme::ACCENT_RED))
+                        .clicked()
+                    {
+                        if let Some(tok) = &app.bench.cancel {
+                            tok.cancel();
+                        }
+                    }
+                    let frac = if app.bench.total > 0 {
+                        app.bench.current_idx as f32 / app.bench.total as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(320.0)
+                            .text(format!(
+                                "{}/{} — {}",
+                                app.bench.current_idx, app.bench.total, app.bench.current_label
+                            )),
+                    );
+                } else {
+                    let run_btn = egui::Button::new(
+                        egui::RichText::new("Run Magnitude Benchmark")
+                            .color(theme::ACCENT_CYAN)
+                            .strong(),
+                    );
+                    if ui.add_enabled(app.mag_caps.installed, run_btn).clicked() {
+                        app.start_magnitude_benchmark(gguf_path.clone(), base_params.clone());
+                    }
+                    if !app.mag_caps.installed {
+                        ui.colored_label(theme::ACCENT_AMBER, "Magnitude CLI not installed.");
+                    }
+                    if let Some(w_idx) = app.bench.winner_idx {
+                        if let Some(winner) = app.bench.results.get(w_idx).cloned() {
+                            if ui.button("Save Winner to Active Profile").clicked() {
+                                if let Some(prof) = app.config.models[model_idx].active_profile_mut() {
+                                    prof.params.runtime = winner.params.runtime;
+                                    if winner.params.runtime == crate::model::RuntimeBackend::Magnitude {
+                                        prof.params.magnitude.context = winner.params.magnitude.context.clone();
+                                        prof.params.magnitude.drafter = winner.params.magnitude.drafter.clone();
+                                    }
+                                    app.save_config_quiet();
+                                    app.set_toast(format!("Applied winner '{}' to active profile", winner.label));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            return;
+        }
+
         ui.horizontal(|ui| {
             ui.strong("Sweep Presets:");
             if ui
@@ -70,20 +182,62 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             {
                 app.bench.grid = BenchmarkGrid::full_preset();
             }
-            let count = app.bench.grid.expand(&base_params).len();
+            ui.separator();
+            ui.add_enabled(
+                !app.bench.running,
+                egui::Checkbox::new(&mut app.bench.grid.use_llama_bench, "Fast llama-bench"),
+            )
+            .on_hover_text(
+                "Uses sibling llama-bench for 3x-5x faster raw kernel sweeps (pp512 / tg128 JSON). Turn off to run HTTP sweeps testing MTP, NgramCache, and TTFT.",
+            );
+            let count = app
+                .bench
+                .grid
+                .expand_for_model(&base_params, gguf_meta.as_ref())
+                .len();
             ui.weak(format!("({count} configs selected)"));
+            if !app.bench.grid.use_llama_bench && !supports_mtp {
+                ui.colored_label(
+                    theme::ACCENT_AMBER,
+                    "(MTP auto-skipped: model has no MTP heads)",
+                );
+            }
         });
+
+        if app.bench.grid.use_llama_bench {
+            ui.horizontal(|ui| {
+                if let Some(ref b) = detected_bench {
+                    ui.colored_label(
+                        theme::ACCENT_GREEN,
+                        format!("llama-bench ready: {}", b.display()),
+                    );
+                    ui.weak("— sweeps raw kernels (MTP/Ngram/TTFT skipped)");
+                } else {
+                    ui.colored_label(
+                        theme::ACCENT_AMBER,
+                        "llama-bench not found — will fall back to HTTP sweep unless installed.",
+                    );
+                    if ui.small_button("Download llama-bench").clicked() {
+                        app.active_view = crate::ui::WorkspaceView::Settings;
+                        app.trigger_release_check();
+                    }
+                }
+            });
+        }
 
         ui.add_space(4.0);
         ui.add_enabled_ui(!app.bench.running, |ui| {
+            let http_mode = !app.bench.grid.use_llama_bench;
             egui::Grid::new("bench_grid")
-                .num_columns(5)
+                .num_columns(6)
                 .spacing([14.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("Context:");
-                    ui.checkbox(&mut app.bench.grid.ctx_32k, "32K");
-                    ui.checkbox(&mut app.bench.grid.ctx_48k, "48K");
-                    ui.checkbox(&mut app.bench.grid.ctx_64k, "64K");
+                    ui.add_enabled(http_mode, egui::Checkbox::new(&mut app.bench.grid.ctx_8k, "8K"));
+                    ui.add_enabled(http_mode, egui::Checkbox::new(&mut app.bench.grid.ctx_16k, "16K"));
+                    ui.add_enabled(http_mode, egui::Checkbox::new(&mut app.bench.grid.ctx_32k, "32K"));
+                    ui.add_enabled(http_mode, egui::Checkbox::new(&mut app.bench.grid.ctx_48k, "48K"));
+                    ui.add_enabled(http_mode, egui::Checkbox::new(&mut app.bench.grid.ctx_64k, "64K"));
                     ui.end_row();
 
                     ui.label("KV Cache:");
@@ -91,31 +245,55 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                     ui.checkbox(&mut app.bench.grid.kv_q8, "Q8_0");
                     ui.checkbox(&mut app.bench.grid.kv_q8_q4, "Q8K/Q4V");
                     ui.checkbox(&mut app.bench.grid.kv_q4, "Q4_0");
+                    ui.label("");
                     ui.end_row();
 
-                    ui.label("MTP Spec:");
-                    ui.checkbox(&mut app.bench.grid.spec_none, "Off");
-                    ui.checkbox(&mut app.bench.grid.spec_mtp_3, "MTP n=3");
-                    ui.checkbox(&mut app.bench.grid.spec_mtp_5, "MTP n=5");
-                    ui.checkbox(&mut app.bench.grid.spec_mtp_7, "MTP n=7");
+                    ui.label("Spec Decode:");
+                    ui.add_enabled(http_mode, egui::Checkbox::new(&mut app.bench.grid.spec_none, "Off"));
+                    ui.add_enabled(
+                        http_mode,
+                        egui::Checkbox::new(&mut app.bench.grid.spec_ngram_cache, "NgramCache"),
+                    )
+                    .on_hover_text("Zero-VRAM speculative decoding (HTTP sweep only).");
+                    ui.add_enabled(
+                        http_mode && supports_mtp,
+                        egui::Checkbox::new(&mut app.bench.grid.spec_mtp_3, "MTP n=3"),
+                    );
+                    ui.add_enabled(
+                        http_mode && supports_mtp,
+                        egui::Checkbox::new(&mut app.bench.grid.spec_mtp_5, "MTP n=5"),
+                    );
+                    ui.add_enabled(
+                        http_mode && supports_mtp,
+                        egui::Checkbox::new(&mut app.bench.grid.spec_mtp_7, "MTP n=7"),
+                    );
                     ui.end_row();
 
                     ui.label("uBatch:");
                     ui.checkbox(&mut app.bench.grid.ub_512, "512");
                     ui.checkbox(&mut app.bench.grid.ub_1024, "1024");
-                    ui.horizontal(|ui| {
-                        ui.label("Gen:");
-                        ui.add(
-                            egui::DragValue::new(&mut app.bench.grid.max_gen_tokens)
-                                .range(64..=512)
-                                .speed(32),
-                        );
+                    if is_moe {
+                        ui.checkbox(&mut app.bench.grid.sweep_ncmoe, "Sweep -ncmoe");
+                    } else {
+                        ui.label("");
+                    }
+                    ui.add_enabled_ui(http_mode, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Gen:");
+                            ui.add(
+                                egui::DragValue::new(&mut app.bench.grid.max_gen_tokens)
+                                    .range(64..=512)
+                                    .speed(32),
+                            );
+                        });
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Prompt:");
-                        for (lbl, k) in [("2K", 2u32), ("8K", 8), ("16K", 16)] {
-                            ui.selectable_value(&mut app.bench.grid.prompt_target_k, k, lbl);
-                        }
+                    ui.add_enabled_ui(http_mode, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Prompt:");
+                            for (lbl, k) in [("2K", 2u32), ("8K", 8), ("16K", 16)] {
+                                ui.selectable_value(&mut app.bench.grid.prompt_target_k, k, lbl);
+                            }
+                        });
                     });
                     ui.end_row();
                 });
@@ -123,7 +301,11 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let count = app.bench.grid.expand(&base_params).len();
+            let count = app
+                .bench
+                .grid
+                .expand_for_model(&base_params, gguf_meta.as_ref())
+                .len();
             if app.bench.running {
                 if ui
                     .button(

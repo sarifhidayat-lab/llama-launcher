@@ -18,7 +18,10 @@ pub struct GgufMetadata {
     pub block_count: Option<u32>,
     pub context_length: Option<u32>,
     pub embedding_length: Option<u32>,
+    pub head_count: Option<u32>,
     pub head_count_kv: Option<u32>,
+    pub key_length: Option<u32>,
+    pub value_length: Option<u32>,
     pub expert_count: Option<u32>,
     pub expert_used_count: Option<u32>,
     pub mtp_layers: Option<u32>,
@@ -196,7 +199,10 @@ fn is_interesting_key(key: &str) -> bool {
         || key.ends_with(".block_count")
         || key.ends_with(".context_length")
         || key.ends_with(".embedding_length")
+        || key.ends_with(".attention.head_count")
         || key.ends_with(".attention.head_count_kv")
+        || key.ends_with(".attention.key_length")
+        || key.ends_with(".attention.value_length")
         || key.ends_with(".expert_count")
         || key.ends_with(".expert_used_count")
         || key.ends_with(".nextn_predict_layers")
@@ -314,7 +320,10 @@ pub fn parse_gguf_metadata(path: &Path) -> Result<GgufMetadata, String> {
     let block_count = get_arch_u32("block_count");
     let context_length = get_arch_u32("context_length");
     let embedding_length = get_arch_u32("embedding_length");
+    let head_count = get_arch_u32("attention.head_count");
     let head_count_kv = get_arch_u32("attention.head_count_kv");
+    let key_length = get_arch_u32("attention.key_length");
+    let value_length = get_arch_u32("attention.value_length");
     let expert_count = get_arch_u32("expert_count");
     let expert_used_count = get_arch_u32("expert_used_count");
     let mtp_layers = get_arch_u32("nextn_predict_layers");
@@ -330,7 +339,10 @@ pub fn parse_gguf_metadata(path: &Path) -> Result<GgufMetadata, String> {
         block_count,
         context_length,
         embedding_length,
+        head_count,
         head_count_kv,
+        key_length,
+        value_length,
         expert_count,
         expert_used_count,
         mtp_layers,
@@ -338,7 +350,169 @@ pub fn parse_gguf_metadata(path: &Path) -> Result<GgufMetadata, String> {
     })
 }
 
-/// Auto-tune `ServerParams` based on parsed GGUF metadata, model size, live GPU VRAM, and System RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VramFitStatus {
+    Comfortable,
+    Tight,
+    LikelyOom,
+    CpuOnly,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VramEstimate {
+    pub weights_gpu_mib: u64,
+    pub kv_cache_mib: u64,
+    pub compute_overhead_mib: u64,
+    pub total_mib: u64,
+    pub fit_status: VramFitStatus,
+}
+
+fn kv_bytes_per_elem(ct: KvCacheType) -> f64 {
+    match ct {
+        KvCacheType::F16 => 2.0,
+        KvCacheType::Q8_0 => 1.0625,
+        KvCacheType::Q4_0 => 0.5625,
+    }
+}
+
+/// Live pre-launch VRAM + KV-cache estimator using parsed GGUF geometry and `ServerParams`.
+/// All arithmetic uses guarded `u64`/`f64` to prevent division-by-zero or integer overflow.
+/// Build an explicit layer-list `llama.cpp` `-ot` regex offloading only upper-layer FFN tensors to CPU RAM
+/// (e.g. `blk\.(24|25|26|27)\.ffn_.*=CPU`), avoiding compressed digit-range off-by-one bugs.
+pub fn build_ffn_offload_regex(start_layer: u32, total_layers: u32) -> String {
+    if total_layers == 0 || start_layer >= total_layers {
+        return String::new();
+    }
+    let list: Vec<String> = (start_layer..total_layers).map(|l| l.to_string()).collect();
+    if list.is_empty() {
+        return String::new();
+    }
+    format!(r"blk\.({})\.ffn_.*=CPU", list.join("|"))
+}
+
+/// Estimate the fraction of total dense layers whose FFN tensors are offloaded to CPU via `-ot`.
+pub fn parse_ffn_offload_fraction(override_tensor: &str, total_layers: u32) -> f64 {
+    let s = override_tensor.trim();
+    if s.is_empty() || total_layers == 0 {
+        return 0.0;
+    }
+    let low = s.to_ascii_lowercase();
+    if !low.contains("ffn_") || !low.contains("=cpu") {
+        return 0.0;
+    }
+    if let (Some(open), Some(close)) = (s.find("blk\\.("), s.find(")\\.ffn_")) {
+        let inner = &s[open + 6..close];
+        if inner.contains('|') || inner.chars().all(|c| c.is_ascii_digit()) {
+            let count = inner
+                .split('|')
+                .filter(|tok| !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()))
+                .count();
+            return (count as f64 / total_layers as f64).clamp(0.0, 1.0);
+        }
+    }
+    // Wildcard FFN offload (e.g. `.ffn_.*_exps.=CPU`)
+    if low.contains("ffn_.*") {
+        return 0.75;
+    }
+    0.0
+}
+
+/// Live pre-launch VRAM + KV-cache estimator using parsed GGUF geometry and `ServerParams`.
+/// All arithmetic uses guarded `u64`/`f64` to prevent division-by-zero or integer overflow.
+pub fn estimate_vram_usage(
+    meta: Option<&GgufMetadata>,
+    model_size_bytes: u64,
+    params: &ServerParams,
+    free_vram_mib: u64,
+) -> VramEstimate {
+    if params.gpu_layers <= 0 {
+        return VramEstimate {
+            weights_gpu_mib: 0,
+            kv_cache_mib: 0,
+            compute_overhead_mib: 0,
+            total_mib: 0,
+            fit_status: VramFitStatus::CpuOnly,
+        };
+    }
+
+    let model_mib = (model_size_bytes / (1024 * 1024)).max(1) as f64;
+    let layers_u32 = meta.and_then(|m| m.block_count).unwrap_or(32).max(1);
+    let layers = layers_u32 as f64;
+    let gpu_layers = (params.gpu_layers as f64).clamp(0.0, layers);
+    let layer_frac = (gpu_layers / layers).clamp(0.0, 1.0);
+
+    // Account for MoE CPU expert offload (-ncmoe) or Dense Hybrid FFN offload (-ot)
+    let offload_gpu_factor = if meta.is_some_and(|m| m.is_moe()) {
+        if let Some(ncmoe) = params.n_cpu_moe {
+            let cpu_frac = (ncmoe as f64 / layers).clamp(0.0, 1.0);
+            (1.0 - 0.70 * cpu_frac).clamp(0.25, 1.0)
+        } else {
+            1.0
+        }
+    } else {
+        let ffn_cpu_frac = parse_ffn_offload_fraction(&params.override_tensor, layers_u32);
+        // FFN/MLP matrices represent ~68% of dense transformer layer weights
+        (1.0 - 0.68 * ffn_cpu_frac).clamp(0.28, 1.0)
+    };
+    let weights_gpu_mib = (model_mib * layer_frac * offload_gpu_factor).round() as u64;
+
+    // KV Cache estimate: layers * head_count_kv * (k_dim * k_bytes + v_dim * v_bytes) * ctx * slots
+    let kv_cache_mib = if params.no_kv_offload {
+        0
+    } else {
+        let head_count = meta.and_then(|m| m.head_count).unwrap_or(32).max(1) as f64;
+        let head_count_kv = meta.and_then(|m| m.head_count_kv).unwrap_or(8).max(1) as f64;
+        let embd = meta
+            .and_then(|m| m.embedding_length)
+            .unwrap_or(4096)
+            .max(256) as f64;
+        let default_head_dim = (embd / head_count).clamp(32.0, 512.0);
+        let k_dim = meta
+            .and_then(|m| m.key_length)
+            .map(|v| v as f64)
+            .unwrap_or(default_head_dim);
+        let v_dim = meta
+            .and_then(|m| m.value_length)
+            .map(|v| v as f64)
+            .unwrap_or(default_head_dim);
+
+        let ctx = (params.context_size as f64).max(512.0);
+        let slots = (params.parallel_slots as f64).max(1.0);
+        let bytes_per_tok_layer = head_count_kv
+            * (k_dim * kv_bytes_per_elem(params.cache_type_k)
+                + v_dim * kv_bytes_per_elem(params.cache_type_v));
+        let kv_bytes = gpu_layers * bytes_per_tok_layer * ctx * slots;
+        (kv_bytes / (1024.0 * 1024.0)).ceil() as u64
+    };
+
+    // Compute buffer + CUDA/Vulkan graph overhead (~320-640 MiB)
+    let batch_extra = ((params.batch_size as u64) / 1024).saturating_mul(64);
+    let compute_overhead_mib = (320 + batch_extra).min(1024);
+
+    let total_mib = weights_gpu_mib
+        .saturating_add(kv_cache_mib)
+        .saturating_add(compute_overhead_mib);
+
+    let fit_status = if free_vram_mib == 0 {
+        VramFitStatus::Tight
+    } else if total_mib + 600 <= free_vram_mib {
+        VramFitStatus::Comfortable
+    } else if total_mib <= free_vram_mib {
+        VramFitStatus::Tight
+    } else {
+        VramFitStatus::LikelyOom
+    };
+
+    VramEstimate {
+        weights_gpu_mib,
+        kv_cache_mib,
+        compute_overhead_mib,
+        total_mib,
+        fit_status,
+    }
+}
+
+/// Auto-tune `ServerParams` based on parsed GGUF metadata, model size, live GPU VRAM, System RAM, and CPU topology.
 /// Returns a concise human-readable summary of applied recommendations.
 pub fn auto_configure_params(
     meta: &GgufMetadata,
@@ -346,6 +520,7 @@ pub fn auto_configure_params(
     gpus: &[GpuInfo],
     devices: &[String],
     ram: Option<&RamInfo>,
+    cpu: Option<&crate::hardware::CpuTopology>,
     params: &mut ServerParams,
 ) -> String {
     let model_mib = (model_size_bytes / (1024 * 1024)).max(1);
@@ -368,29 +543,58 @@ pub fn auto_configure_params(
         params.cache_reuse = 256;
     }
 
-    // MTP speculative decoding only when model actually has MTP support
+    let mut notes = Vec::new();
+    let is_chat_single_slot =
+        params.server_mode == crate::model::ServerMode::Chat && params.parallel_slots == 1;
+
+    // Strict priority: DraftMtp (if model supports) -> preserve external draft -> NgramCache (Chat + single slot only)
     if meta.supports_mtp() {
         params.spec_type = SpecType::DraftMtp;
         params.spec_draft_n_max = 5;
-    } else if params.spec_type == SpecType::DraftMtp {
-        params.spec_type = SpecType::None;
+        notes.push("MTP-5 enabled".to_string());
+    } else {
+        if params.spec_type == SpecType::DraftMtp {
+            params.spec_type = SpecType::None;
+        }
+        if is_chat_single_slot && params.spec_type == SpecType::None {
+            params.spec_type = SpecType::NgramCache;
+            notes.push("ngram-cache enabled (0 VRAM coding boost)".to_string());
+        }
     }
 
-    let mut notes = Vec::new();
+    let apply_hybrid_cpu_tuning = |p: &mut ServerParams, out: &mut Vec<String>| {
+        p.slot_save_enabled = true;
+        if let Some(c) = cpu {
+            p.threads = Some(c.recommended_gen_threads);
+            p.threads_batch = Some(c.recommended_batch_threads);
+            p.process_priority = 2;
+            out.push(format!(
+                "P-core -t {} / -tb {} + --prio 2 + SSD slot cache",
+                c.recommended_gen_threads, c.recommended_batch_threads
+            ));
+        } else {
+            p.process_priority = 2;
+            out.push("--prio 2 + SSD slot cache".to_string());
+        }
+    };
 
     if free_vram_mib == 0 {
         // CPU-only fallback
         params.gpu_layers = 0;
         params.n_cpu_moe = None;
+        params.override_tensor.clear();
         params.fit_mode = false;
         params.context_size = native_ctx.min(16384);
         params.cache_type_k = KvCacheType::Q8_0;
         params.cache_type_v = KvCacheType::Q8_0;
-        notes.push("CPU mode (-ngl 0, 16K Q8 KV)".to_string());
+        apply_hybrid_cpu_tuning(params, &mut notes);
+        notes.insert(0, "CPU mode (-ngl 0, 16K Q8 KV)".to_string());
     } else if meta.is_moe() && model_mib + 1500 > free_vram_mib {
         // Large MoE exceeding VRAM: keep attention + KV on GPU, offload MoE experts to CPU RAM
         params.gpu_layers = 999;
+        params.override_tensor.clear();
         params.fit_mode = true;
+        params.no_kv_offload = false;
         params.cache_type_k = KvCacheType::Q8_0;
         params.cache_type_v = KvCacheType::Q4_0;
         params.context_size = native_ctx.min(32768);
@@ -398,54 +602,97 @@ pub fn auto_configure_params(
             ((model_mib + 1500 - free_vram_mib) as f64 / model_mib as f64).clamp(0.15, 1.0);
         let ncmoe = ((layers as f64) * deficit_ratio).ceil() as u32;
         params.n_cpu_moe = Some(ncmoe.clamp(1, layers));
-        notes.push(format!(
-            "MoE hybrid (-ngl 999, -ncmoe {}, -fit on, {}K Q8K/Q4V)",
-            params.n_cpu_moe.unwrap(),
-            params.context_size / 1024
-        ));
+        notes.insert(
+            0,
+            format!(
+                "MoE Hybrid Offload (-ngl 999, -ncmoe {}, -fit on, {}K Q8K/Q4V)",
+                params.n_cpu_moe.unwrap(),
+                params.context_size / 1024
+            ),
+        );
+        apply_hybrid_cpu_tuning(params, &mut notes);
     } else if model_mib + 2000 < free_vram_mib {
         // Comfortable full GPU fit
         params.gpu_layers = 999;
         params.n_cpu_moe = None;
+        params.override_tensor.clear();
         params.fit_mode = false;
+        params.no_kv_offload = false;
         params.cache_type_k = KvCacheType::Q8_0;
         params.cache_type_v = KvCacheType::Q8_0;
         params.context_size = native_ctx.min(65536);
-        notes.push(format!(
-            "Full GPU (-ngl 999, {}K Q8 KV)",
-            params.context_size / 1024
-        ));
+        notes.insert(
+            0,
+            format!(
+                "Full GPU (-ngl 999, {}K Q8 KV)",
+                params.context_size / 1024
+            ),
+        );
     } else if model_mib + 700 < free_vram_mib {
         // Tight full GPU fit -> asymmetric Q8K/Q4V + --fit on
         params.gpu_layers = 999;
         params.n_cpu_moe = None;
+        params.override_tensor.clear();
         params.fit_mode = true;
+        params.no_kv_offload = false;
         params.cache_type_k = KvCacheType::Q8_0;
         params.cache_type_v = KvCacheType::Q4_0;
         params.context_size = native_ctx.min(32768);
-        notes.push(format!(
-            "Tight GPU (-ngl 999, -fit on, {}K Q8K/Q4V)",
-            params.context_size / 1024
-        ));
+        notes.insert(
+            0,
+            format!(
+                "Tight GPU (-ngl 999, -fit on, {}K Q8K/Q4V)",
+                params.context_size / 1024
+            ),
+        );
     } else {
-        // Dense model larger than VRAM -> partial GPU offload + --fit on
-        let mib_per_layer = (model_mib as f64 / layers as f64).max(1.0);
-        let usable = free_vram_mib.saturating_sub(1024) as f64;
-        let est_ngl = ((usable / mib_per_layer).floor() as i32).clamp(0, layers as i32);
-        params.gpu_layers = est_ngl;
+        // Dense model larger than VRAM
+        let spill_mib = model_mib.saturating_add(1200).saturating_sub(free_vram_mib);
         params.n_cpu_moe = None;
-        params.fit_mode = true;
+        params.no_kv_offload = false;
         params.cache_type_k = KvCacheType::Q8_0;
         params.cache_type_v = KvCacheType::Q4_0;
-        params.context_size = native_ctx.min(16384);
-        notes.push(format!(
-            "Partial offload (-ngl {est_ngl}/{layers}, -fit on, {}K Q8K/Q4V)",
-            params.context_size / 1024
-        ));
-    }
 
-    if meta.supports_mtp() {
-        notes.push("MTP-5 enabled".to_string());
+        if spill_mib <= 4608 {
+            // Mild spill (<= 4.5 GB): Dense Hybrid Offload — keep Attention + KV in VRAM, offload upper FFN to RAM
+            // Keep -fit off so llama-server honors exact explicit -ot placement.
+            let ffn_mib_total = (model_mib as f64) * 0.68;
+            let ffn_mib_per_layer = (ffn_mib_total / layers as f64).max(1.0);
+            let offload_layers =
+                ((spill_mib as f64 / ffn_mib_per_layer).ceil() as u32).clamp(1, layers);
+            let start_layer = layers.saturating_sub(offload_layers);
+            params.gpu_layers = 999;
+            params.fit_mode = false;
+            params.override_tensor = build_ffn_offload_regex(start_layer, layers);
+            params.context_size = native_ctx.min(24576);
+            notes.insert(
+                0,
+                format!(
+                    "Dense Hybrid Offload (-ngl 999, -ot FFN L{start_layer}-L{}, {}K Q8K/Q4V, ~{:.1} GB RAM spill)",
+                    layers.saturating_sub(1),
+                    params.context_size / 1024,
+                    spill_mib as f64 / 1024.0
+                ),
+            );
+            apply_hybrid_cpu_tuning(params, &mut notes);
+        } else {
+            // Heavy spill (> 4.5 GB): blunt partial offload with clear warning for coding agents
+            let mib_per_layer = (model_mib as f64 / layers as f64).max(1.0);
+            let usable = free_vram_mib.saturating_sub(1024) as f64;
+            let est_ngl = ((usable / mib_per_layer).floor() as i32).clamp(0, layers as i32);
+            params.gpu_layers = est_ngl;
+            params.override_tensor.clear();
+            params.fit_mode = true;
+            params.context_size = native_ctx.min(16384);
+            notes.insert(
+                0,
+                format!(
+                    "Heavy spill (~{:.1} GB) — partial offload (-ngl {est_ngl}/{layers}, 16K Q8K/Q4V); prefer smaller quant or MoE model for coding agents",
+                    spill_mib as f64 / 1024.0
+                ),
+            );
+            apply_hybrid_cpu_tuning(params, &mut notes);
+        }
     }
 
     format!("Auto-configured: {}", notes.join(" + "))
@@ -543,10 +790,40 @@ mod tests {
             total_mib: 8192,
         }];
         let mut p = ServerParams::default();
-        auto_configure_params(&moe, 18 * 1024 * 1024 * 1024, &gpu_8gb, &[], None, &mut p);
+        auto_configure_params(&moe, 18 * 1024 * 1024 * 1024, &gpu_8gb, &[], None, None, &mut p);
         assert!(p.n_cpu_moe.unwrap_or(0) > 0);
         assert!(p.fit_mode);
         assert_eq!(p.cache_type_k, KvCacheType::Q8_0);
         assert_eq!(p.cache_type_v, KvCacheType::Q4_0);
+    }
+
+    #[test]
+    fn vram_estimator_scales_with_kv_quant_slots_and_moe() {
+        let meta = GgufMetadata {
+            architecture: "qwen3".into(),
+            block_count: Some(36),
+            context_length: Some(65536),
+            embedding_length: Some(4096),
+            head_count: Some(32),
+            head_count_kv: Some(8),
+            ..Default::default()
+        };
+        let mut p_f16 = ServerParams::default();
+        p_f16.gpu_layers = 99;
+        p_f16.context_size = 32768;
+        p_f16.cache_type_k = KvCacheType::F16;
+        p_f16.cache_type_v = KvCacheType::F16;
+
+        let mut p_q8_q4 = p_f16.clone();
+        p_q8_q4.cache_type_k = KvCacheType::Q8_0;
+        p_q8_q4.cache_type_v = KvCacheType::Q4_0;
+
+        let est_f16 = estimate_vram_usage(Some(&meta), 5 * 1024 * 1024 * 1024, &p_f16, 12000);
+        let est_q = estimate_vram_usage(Some(&meta), 5 * 1024 * 1024 * 1024, &p_q8_q4, 12000);
+        assert!(est_q.kv_cache_mib < est_f16.kv_cache_mib);
+        assert_eq!(est_q.fit_status, VramFitStatus::Comfortable);
+
+        let est_oom = estimate_vram_usage(Some(&meta), 5 * 1024 * 1024 * 1024, &p_f16, 4000);
+        assert_eq!(est_oom.fit_status, VramFitStatus::LikelyOom);
     }
 }

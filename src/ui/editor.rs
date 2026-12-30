@@ -65,18 +65,11 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 );
                 if ui.add_enabled(!port_in_use, btn).clicked() {
                     app.save_config_quiet();
-                    let (webui_config_path, mcp_config_path) =
-                        app.sync_active_skills_on_launch(port);
-                    app.send_cmd(AppCommand::Launch {
-                        llama_exe: llama_exe.clone(),
-                        model: model_clone.clone(),
-                        profile: profile_clone.clone(),
-                        mode: default_mode,
-                        webui_config_path,
-                        mcp_config_path,
-                    });
-                    app.selected_console_port = Some(port);
-                    app.dock.focus_or_open(ToolWindowId::OutputConsole);
+                    app.request_launch_profile(
+                        model_clone.clone(),
+                        profile_clone.clone(),
+                        default_mode,
+                    );
                 }
                 if port_in_use {
                     ui.colored_label(
@@ -98,6 +91,67 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 app.set_toast("Saved profile");
             }
 
+            if ui
+                .button(egui::RichText::new("Connect Client").color(theme::ACCENT_CYAN))
+                .on_hover_text("Copy ready-to-use config for Claude Code, Cursor, Cline, Roo, Continue, or Aider")
+                .clicked()
+            {
+                app.connect_drawer_open = true;
+            }
+
+            let gguf_meta_rt = app
+                .get_gguf_metadata(&model_clone.gguf_path)
+                .as_ref()
+                .ok()
+                .cloned();
+            let host_spec_rt = crate::hf::HostSpec {
+                vram_mib: crate::hardware::aggregate_gpu_vram(&app.gpus)
+                    .map(|g| g.total_mib)
+                    .unwrap_or(0),
+                ram_mib: app.ram.as_ref().map(|r| r.total_mib).unwrap_or(0),
+            };
+            let resolved_rt = crate::magnitude::resolve_runtime_backend(
+                profile_clone.params.runtime,
+                profile_clone.params.server_mode,
+                gguf_meta_rt.as_ref(),
+                &model_clone.name,
+                model_clone.size_bytes,
+                host_spec_rt,
+                &app.mag_caps,
+            );
+            ui.separator();
+            ui.label("Runtime:");
+            if let Some(prof) = app.config.models[model_idx].active_profile_mut() {
+                let prev = prof.params.runtime;
+                egui::ComboBox::from_id_salt("runtime_backend_combo")
+                    .selected_text(prof.params.runtime.label())
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for rt in crate::model::RuntimeBackend::ALL {
+                            ui.selectable_value(&mut prof.params.runtime, rt, rt.label());
+                        }
+                    });
+                if prof.params.runtime != prev {
+                    app.dirty = true;
+                }
+            }
+            let badge_col = if resolved_rt.backend == crate::model::RuntimeBackend::Magnitude {
+                theme::ACCENT_CYAN
+            } else {
+                theme::ACCENT_GREEN
+            };
+            ui.colored_label(
+                badge_col,
+                egui::RichText::new(format!("→ {}", resolved_rt.backend.label())).small(),
+            )
+            .on_hover_text(&resolved_rt.reason);
+            if resolved_rt.suggest_install_magnitude && !app.mag_caps.installed {
+                if ui.small_button("Install Magnitude CLI...").clicked() {
+                    app.show_prerun_dialog = true;
+                    app.refresh_readiness_report();
+                }
+            }
+
             let alias = opencode::effective_alias(&model_clone, &profile_clone);
             let is_registered = app.opencode_registered.contains(&alias);
             if is_registered {
@@ -109,10 +163,14 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                     .clicked()
                 {
                     app.save_config_quiet();
-                    match opencode::register_profile_to_opencode(
+                    let router_port = app.router_running.then_some(app.config.router.port);
+                    match opencode::register_profile_to_opencode_with_options(
                         &opencode_path,
                         &model_clone,
                         &profile_clone,
+                        resolved_rt.backend,
+                        router_port,
+                        None,
                     ) {
                         Ok(msg) => {
                             app.refresh_opencode_registered();
@@ -140,10 +198,14 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 .clicked()
             {
                 app.save_config_quiet();
-                match opencode::register_profile_to_opencode(
+                let router_port = app.router_running.then_some(app.config.router.port);
+                match opencode::register_profile_to_opencode_with_options(
                     &opencode_path,
                     &model_clone,
                     &profile_clone,
+                    resolved_rt.backend,
+                    router_port,
+                    None,
                 ) {
                     Ok(msg) => {
                         app.refresh_opencode_registered();
@@ -206,11 +268,24 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
 
     ui.add_space(6.0);
 
-    // Cached GGUF metadata inspection + live hardware snapshots for Auto-Configure
+    // Cached GGUF metadata inspection + live hardware snapshots for Auto-Configure & VRAM Estimator
     let gguf_meta = app.get_gguf_metadata(&model_clone.gguf_path).clone();
-    let gpus_snap = app.gpus.clone();
+    let gpus_snap = app.effective_gpus();
     let devices_snap = app.devices.clone().unwrap_or_default();
     let ram_snap = app.ram.clone();
+    let cpu_snap = app.cpu_topology.clone();
+    let lan_ip_snap = app.cached_lan_ip.clone();
+    let caps_snap = app.llama_caps.clone();
+    let mmproj_exists = profile_clone
+        .params
+        .mmproj_path
+        .as_ref()
+        .map(|p| app.check_path_exists_cached(p));
+    let draft_exists = profile_clone
+        .params
+        .draft_model_path
+        .as_ref()
+        .map(|p| app.check_path_exists_cached(p));
     let model_size_bytes = model_clone.size_bytes;
     let mut auto_toast: Option<String> = None;
 
@@ -248,6 +323,7 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                                 &gpus_snap,
                                 &devices_snap,
                                 ram_snap.as_ref(),
+                                Some(&cpu_snap),
                                 &mut profile.params,
                             );
                             changed = true;
@@ -259,7 +335,65 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         ui.add_space(4.0);
     }
 
-    let warnings = profile.params.validation_warnings();
+    // Live Pre-Launch VRAM & KV-Cache Estimator Bar
+    {
+        let free_vram_mib: u64 = crate::hardware::aggregate_gpu_vram(&gpus_snap)
+            .map(|g| g.free_mib as u64)
+            .unwrap_or(0);
+        let total_vram_mib: u64 = crate::hardware::aggregate_gpu_vram(&gpus_snap)
+            .map(|g| g.total_mib as u64)
+            .unwrap_or(0);
+        let est = gguf::estimate_vram_usage(
+            gguf_meta.as_ref().ok(),
+            model_size_bytes,
+            &profile.params,
+            free_vram_mib,
+        );
+        let (fit_lbl, fit_col) = match est.fit_status {
+            gguf::VramFitStatus::Comfortable => ("Comfortable Fit", theme::ACCENT_GREEN),
+            gguf::VramFitStatus::Tight => ("Tight Fit", theme::ACCENT_AMBER),
+            gguf::VramFitStatus::LikelyOom => ("Likely OOM / Spill", theme::ACCENT_RED),
+            gguf::VramFitStatus::CpuOnly => ("CPU Only", theme::TEXT_SECONDARY),
+        };
+        theme::glass_card().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(fit_col, egui::RichText::new(format!("VRAM Est: {fit_lbl}")).strong());
+                ui.label(format!(
+                    "~{:.2} GB total  (Weights {:.2} GB + KV {:.2} GB + Compute {:.2} GB)",
+                    est.total_mib as f64 / 1024.0,
+                    est.weights_gpu_mib as f64 / 1024.0,
+                    est.kv_cache_mib as f64 / 1024.0,
+                    est.compute_overhead_mib as f64 / 1024.0,
+                ));
+                if total_vram_mib > 0 {
+                    let frac = (est.total_mib as f32 / free_vram_mib.max(1) as f32).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(140.0)
+                            .fill(fit_col)
+                            .text(format!(
+                                "{:.1}/{:.1} GB free",
+                                est.total_mib as f64 / 1024.0,
+                                free_vram_mib as f64 / 1024.0
+                            )),
+                    );
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    let mut warnings = profile
+        .params
+        .validation_warnings_with_fs(mmproj_exists, draft_exists);
+    if caps_snap.probed {
+        if profile.params.fit_mode && !caps_snap.supports_fit {
+            warnings.push("Active llama-server binary does not advertise -fit support.".to_string());
+        }
+        if profile.params.n_cpu_moe.is_some() && !caps_snap.supports_ncmoe {
+            warnings.push("Active llama-server binary does not advertise -ncmoe support.".to_string());
+        }
+    }
     if !warnings.is_empty() {
         theme::glass_banner_warn().show(ui, |ui| {
                 for w in &warnings {
@@ -329,8 +463,9 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
 
             // Section 1: Server & Reasoning (Expanded by default)
             let srv_summary = format!(
-                ":{}  |  {}  |  {}",
+                ":{}  |  {}  |  {}  |  {}",
                 p.port,
+                p.server_mode.label(),
                 p.reasoning_format.as_str(),
                 if p.jinja { "jinja" } else { "no-jinja" }
             );
@@ -354,9 +489,30 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                         },
                         "Host:",
                         |ui, w, p, ch| {
-                            *ch |= ui
-                                .add_sized([w, 22.0], egui::TextEdit::singleline(&mut p.host))
-                                .changed();
+                            let is_lan = p.host.trim() == "0.0.0.0";
+                            ui.horizontal(|ui| {
+                                *ch |= ui
+                                    .add_sized(
+                                        [(w - 64.0).max(80.0), 22.0],
+                                        egui::TextEdit::singleline(&mut p.host),
+                                    )
+                                    .changed();
+                                if ui
+                                    .selectable_label(is_lan, "LAN")
+                                    .on_hover_text(match &lan_ip_snap {
+                                        Some(ip) => format!("Toggle 0.0.0.0 LAN bind (detected IP: {ip})"),
+                                        None => "Toggle 0.0.0.0 LAN bind".to_string(),
+                                    })
+                                    .clicked()
+                                {
+                                    p.host = if is_lan {
+                                        "127.0.0.1".to_string()
+                                    } else {
+                                        "0.0.0.0".to_string()
+                                    };
+                                    *ch = true;
+                                }
+                            });
                         },
                     );
                     draw_form_row(
@@ -383,6 +539,100 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                                 .changed();
                         },
                     );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Server Mode:",
+                        |ui, w, p, ch| {
+                            egui::ComboBox::from_id_salt("server_mode_combo")
+                                .width(w)
+                                .selected_text(p.server_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in crate::model::ServerMode::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut p.server_mode,
+                                                mode,
+                                                mode.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            *ch = true;
+                                        }
+                                    }
+                                });
+                        },
+                        "API Key (--api-key):",
+                        |ui, w, p, ch| {
+                            ui.horizontal(|ui| {
+                                *ch |= ui
+                                    .add_sized(
+                                        [(w - 58.0).max(80.0), 22.0],
+                                        egui::TextEdit::singleline(&mut p.api_key)
+                                            .password(true)
+                                            .hint_text("Optional LAN auth"),
+                                    )
+                                    .changed();
+                                if ui.small_button("Gen").on_hover_text("Generate random API key").clicked() {
+                                    p.api_key = format!(
+                                        "sk-ll-{}",
+                                        &uuid::Uuid::new_v4().simple().to_string()[..18]
+                                    );
+                                    *ch = true;
+                                }
+                            });
+                        },
+                    );
+                    if p.server_mode != crate::model::ServerMode::Chat {
+                        draw_form_row(
+                            ui,
+                            cols,
+                            p,
+                            &mut changed,
+                            "Pooling (--pooling):",
+                            |ui, w, p, ch| {
+                                egui::ComboBox::from_id_salt("pooling_combo")
+                                    .width(w)
+                                    .selected_text(if p.pooling.is_empty() {
+                                        "default"
+                                    } else {
+                                        p.pooling.as_str()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for opt in ["", "mean", "cls", "last", "rank"] {
+                                            let lbl = if opt.is_empty() { "default" } else { opt };
+                                            if ui
+                                                .selectable_value(&mut p.pooling, opt.to_string(), lbl)
+                                                .changed()
+                                            {
+                                                *ch = true;
+                                            }
+                                        }
+                                    });
+                            },
+                            "Sidecar Presets:",
+                            |ui, _w, p, ch| {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Embed :8081").clicked() {
+                                        p.server_mode = crate::model::ServerMode::Embedding;
+                                        p.port = 8081;
+                                        p.context_size = 8192;
+                                        p.pooling = "mean".to_string();
+                                        *ch = true;
+                                    }
+                                    if ui.small_button("Rerank :8082").clicked() {
+                                        p.server_mode = crate::model::ServerMode::Reranking;
+                                        p.port = 8082;
+                                        p.context_size = 8192;
+                                        p.pooling = "rank".to_string();
+                                        *ch = true;
+                                    }
+                                });
+                            },
+                        );
+                    }
                     draw_form_row(
                         ui,
                         cols,
@@ -640,13 +890,33 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                         &mut changed,
                         "Memory Flags:",
                         |ui, _w, p, ch| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 *ch |= ui
                                     .checkbox(&mut p.fit_mode, "-fit on")
                                     .on_hover_text("Auto-fit context & offload to device VRAM")
                                     .changed();
                                 *ch |= ui.checkbox(&mut p.no_mmap, "--no-mmap").changed();
                                 *ch |= ui.checkbox(&mut p.mlock, "--mlock").changed();
+                                *ch |= ui
+                                    .checkbox(&mut p.kv_unified, "--kv-unified")
+                                    .on_hover_text("Share a single unified KV cache pool across slots (saves VRAM).")
+                                    .changed();
+                                *ch |= ui
+                                    .checkbox(&mut p.no_kv_offload, "--no-kv-offload")
+                                    .on_hover_text("Keep KV cache in RAM instead of VRAM (Hybrid Offload fallback when VRAM is tight).")
+                                    .changed();
+                                *ch |= ui
+                                    .checkbox(&mut p.strict_vram, "Strict VRAM")
+                                    .on_hover_text(
+                                        "Sets GGML_CUDA_ENABLE_UNIFIED_MEMORY=0 to prevent CUDA unified memory spill. Note: on Windows NVIDIA, also set Control Panel → CUDA - Sysmem Fallback Policy → Prefer No Sysmem Fallback.",
+                                    )
+                                    .changed();
+                                *ch |= ui
+                                    .checkbox(&mut p.slot_save_enabled, "SSD Slot Cache")
+                                    .on_hover_text(
+                                        "Pass --slot-save-path so Auto-Model Router can save/restore KV cache across swaps.",
+                                    )
+                                    .changed();
                             });
                         },
                         "CPU Threads (-t / -tb):",
@@ -671,7 +941,94 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                                     p.threads_batch = if tb_val > 0 { Some(tb_val) } else { None };
                                     *ch = true;
                                 }
+                                if ui
+                                    .small_button("P-Cores")
+                                    .on_hover_text(format!(
+                                        "Set -t to physical cores ({}) and -tb to logical cores ({})",
+                                        cpu_snap.recommended_gen_threads,
+                                        cpu_snap.recommended_batch_threads
+                                    ))
+                                    .clicked()
+                                {
+                                    p.threads = Some(cpu_snap.recommended_gen_threads);
+                                    p.threads_batch = Some(cpu_snap.recommended_batch_threads);
+                                    *ch = true;
+                                }
                             });
+                        },
+                    );
+                    draw_form_row(
+                        ui,
+                        cols,
+                        p,
+                        &mut changed,
+                        "Priority / NUMA:",
+                        |ui, _w, p, ch| {
+                            ui.horizontal(|ui| {
+                                let prio_lbl = match p.process_priority {
+                                    0 => "0 (Normal)",
+                                    1 => "1 (Medium)",
+                                    2 => "2 (High)",
+                                    3 => "3 (Realtime)",
+                                    _ => "0 (Normal)",
+                                };
+                                egui::ComboBox::from_id_salt("editor_prio_combo")
+                                    .width(102.0)
+                                    .selected_text(prio_lbl)
+                                    .show_ui(ui, |ui| {
+                                        for (val, lbl) in [
+                                            (0_i32, "0 (Normal)"),
+                                            (1_i32, "1 (Medium)"),
+                                            (2_i32, "2 (High)"),
+                                            (3_i32, "3 (Realtime)"),
+                                        ] {
+                                            if ui
+                                                .selectable_value(&mut p.process_priority, val, lbl)
+                                                .changed()
+                                            {
+                                                *ch = true;
+                                            }
+                                        }
+                                    });
+                                let numa_lbl = if p.numa_mode.is_empty() {
+                                    "NUMA: Off"
+                                } else {
+                                    p.numa_mode.as_str()
+                                };
+                                egui::ComboBox::from_id_salt("editor_numa_combo")
+                                    .width(104.0)
+                                    .selected_text(numa_lbl)
+                                    .show_ui(ui, |ui| {
+                                        for (val, lbl) in [
+                                            ("", "Off"),
+                                            ("distribute", "distribute"),
+                                            ("isolate", "isolate"),
+                                            ("numactl", "numactl"),
+                                        ] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut p.numa_mode,
+                                                    val.to_string(),
+                                                    lbl,
+                                                )
+                                                .changed()
+                                            {
+                                                *ch = true;
+                                            }
+                                        }
+                                    });
+                            });
+                        },
+                        "CPU Mask (--cpu-mask):",
+                        |ui, w, p, ch| {
+                            *ch |= ui
+                                .add_sized(
+                                    [w, 22.0],
+                                    egui::TextEdit::singleline(&mut p.cpu_mask)
+                                        .hint_text("e.g. 0xff (empty = auto)"),
+                                )
+                                .on_hover_text("Hex bitmask to pin llama-server threads to specific CPU cores.")
+                                .changed();
                         },
                     );
                 },

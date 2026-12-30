@@ -1,6 +1,6 @@
 use crate::hf::{
-    self, DownloadJobStatus, HfCategoryFilter, HfGgufItem, HfModelSummary, HfSortMode, HostFit,
-    HostSpec,
+    self, DownloadJobStatus, HfCategoryFilter, HfFitFilter, HfGgufItem, HfModelSummary, HfSortMode,
+    HostSpec, HybridOffloadTier,
 };
 use crate::ui::{theme, LlamaLauncherApp};
 use eframe::egui;
@@ -122,22 +122,34 @@ fn draw_search_toolbar(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
 
             ui.separator();
 
-            // Host-Spec Recommendation Filter
-            let fit_btn = ui.selectable_label(
-                app.hf_ui.only_fits_host,
-                egui::RichText::new("Fits My PC").color(if app.hf_ui.only_fits_host {
-                    theme::ACCENT_GREEN
-                } else {
-                    theme::TEXT_PRIMARY
-                }),
-            );
-            if fit_btn
-                .on_hover_text(
-                    "Recommend & prioritize models that fit your detected GPU VRAM + System RAM",
-                )
-                .clicked()
-            {
-                app.hf_ui.only_fits_host = !app.hf_ui.only_fits_host;
+            // Host-Spec / Hybrid Offload Filter Pills
+            for ff in HfFitFilter::ALL {
+                let selected = app.hf_ui.fit_filter == ff;
+                let color = match ff {
+                    HfFitFilter::FullGpuOnly if selected => theme::ACCENT_GREEN,
+                    HfFitFilter::HybridOffload if selected => theme::ACCENT_CYAN,
+                    HfFitFilter::FitsMyPc if selected => theme::ACCENT_GREEN,
+                    _ => theme::TEXT_PRIMARY,
+                };
+                let tip = match ff {
+                    HfFitFilter::FitsMyPc => {
+                        "Show models that fit in VRAM or VRAM + usable RAM (Q4_K_M est., 4.5 GiB OS reserve)"
+                    }
+                    HfFitFilter::HybridOffload => {
+                        "Show models that can run with Hybrid Offload (GPU + RAM split)"
+                    }
+                    HfFitFilter::FullGpuOnly => {
+                        "Show only models that fit completely in GPU VRAM at Q4_K_M"
+                    }
+                    HfFitFilter::All => "",
+                };
+                if ui
+                    .selectable_label(selected, egui::RichText::new(ff.label()).color(color))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    app.hf_ui.fit_filter = if selected { HfFitFilter::All } else { ff };
+                }
             }
 
             // Right-aligned parallel connections selector
@@ -165,7 +177,7 @@ fn draw_search_toolbar(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             // Host Spec summary pill
-            let host_str = format_host_spec_summary(host);
+            let host_str = format_host_spec_summary(host, app.cpu_topology.physical_cores as usize);
             ui.colored_label(theme::ACCENT_CYAN, format!("Host: {host_str}"));
             ui.separator();
             ui.weak(format!(
@@ -208,26 +220,25 @@ fn draw_catalog_grid(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             }
         }
         Some(Ok(models)) => {
-            // Optionally filter & sort by host spec recommendation
+            // Optionally filter & sort by host spec / Hybrid Offload tier (scored strictly at Q4_K_M)
+            let filter = app.hf_ui.fit_filter;
             let mut visible: Vec<&HfModelSummary> = models
                 .iter()
                 .filter(|m| {
-                    if !app.hf_ui.only_fits_host {
-                        return true;
+                    let tier = hf::classify_model_hybrid_offload(m, host);
+                    match filter {
+                        HfFitFilter::All => true,
+                        HfFitFilter::FitsMyPc => {
+                            tier.fits_pc_with_magnitude(app.mag_caps.installed)
+                        }
+                        HfFitFilter::HybridOffload => tier.is_hybrid(),
+                        HfFitFilter::FullGpuOnly => tier == HybridOffloadTier::FullGpu,
                     }
-                    let fit = hf::estimate_model_fit_from_params(m.params_billions, host);
-                    fit.is_recommended_fit() || fit == HostFit::Unknown
                 })
                 .collect();
 
-            if app.hf_ui.only_fits_host {
-                visible.sort_by_key(|m| match hf::estimate_model_fit_from_params(m.params_billions, host) {
-                    HostFit::FullGpu => 0,
-                    HostFit::PartialGpu => 1,
-                    HostFit::CpuOnly => 2,
-                    HostFit::Unknown => 3,
-                    HostFit::TooLarge => 4,
-                });
+            if filter != HfFitFilter::All {
+                visible.sort_by_key(|m| hf::classify_model_hybrid_offload(m, host).sort_rank());
             }
 
             if visible.is_empty() {
@@ -284,12 +295,14 @@ fn draw_model_card(
     card_h: f32,
 ) -> bool {
     let mut open_clicked = false;
-    let fit = hf::estimate_model_fit_from_params(m.params_billions, host);
+    let tier = hf::classify_model_hybrid_offload(m, host);
 
-    let border_col = if fit == HostFit::FullGpu {
-        egui::Color32::from_rgb(46, 86, 66)
-    } else {
-        theme::VS_BORDER
+    let border_col = match tier {
+        HybridOffloadTier::FullGpu => egui::Color32::from_rgb(46, 86, 66),
+        HybridOffloadTier::MoeHybridFast | HybridOffloadTier::MoeSsdStream => {
+            egui::Color32::from_rgb(48, 86, 98)
+        }
+        _ => theme::VS_BORDER,
     };
 
     egui::Frame::new()
@@ -364,10 +377,10 @@ fn draw_model_card(
 
             ui.add_space(6.0);
 
-            // Row 4: Host Fit verdict pill
+            // Row 4: Host Fit / Hybrid Offload verdict pill
             ui.horizontal(|ui| {
-                if fit != HostFit::Unknown {
-                    draw_host_fit_pill(ui, fit, true);
+                if tier != HybridOffloadTier::Unknown {
+                    draw_hybrid_tier_pill(ui, tier, true);
                 } else {
                     draw_spec_badge(ui, "Inspect Files for Size", theme::TEXT_SECONDARY);
                 }
@@ -516,7 +529,7 @@ fn draw_model_details_popup(app: &mut LlamaLauncherApp, ctx: &egui::Context) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.weak(format!(
                             "Host: {}  |  {}x parallel",
-                            format_host_spec_summary(host),
+                            format_host_spec_summary(host, app.cpu_topology.physical_cores as usize),
                             parallel_conns
                         ));
                     });
@@ -528,14 +541,18 @@ fn draw_model_details_popup(app: &mut LlamaLauncherApp, ctx: &egui::Context) {
                 } else if let Some(Err(e)) = &app.hf_ui.repo_files {
                     ui.colored_label(theme::ACCENT_RED, e);
                 } else if let Some(Ok(items)) = &app.hf_ui.repo_files {
-                    let recommended_idx = hf::pick_recommended_quant(items, host);
+                    let is_moe = summary_opt.as_ref().is_some_and(|m| m.is_moe());
+                    let active_b = summary_opt.as_ref().and_then(|m| m.active_params_billions);
+                    let recommended_idx =
+                        hf::pick_recommended_quant_with_moe(items, is_moe, active_b, host);
                     let first_mmproj = items.iter().find(|it| it.is_mmproj).cloned();
                     if app.hf_ui.selected_quant_idx >= items.len() {
                         app.hf_ui.selected_quant_idx = recommended_idx.unwrap_or(0);
                     }
 
                     let sel = &items[app.hf_ui.selected_quant_idx];
-                    let sel_fit = hf::estimate_host_fit(sel.total_bytes, host);
+                    let sel_tier =
+                        hf::classify_hybrid_offload(sel.total_bytes, is_moe, active_b, host);
 
                     let rec_tag = if recommended_idx == Some(app.hf_ui.selected_quant_idx) {
                         " [Recommended]"
@@ -554,11 +571,16 @@ fn draw_model_details_popup(app: &mut LlamaLauncherApp, ctx: &egui::Context) {
                         .selected_text(selected_text)
                         .show_ui(ui, |ui| {
                             for (idx, it) in items.iter().enumerate() {
-                                let fit_i = hf::estimate_host_fit(it.total_bytes, host);
+                                let tier_i = hf::classify_hybrid_offload(
+                                    it.total_bytes,
+                                    is_moe,
+                                    active_b,
+                                    host,
+                                );
                                 let fit_txt = if it.is_mmproj {
                                     "Vision Adapter"
                                 } else {
-                                    fit_i.badge_label()
+                                    tier_i.label(false)
                                 };
                                 let rec = if recommended_idx == Some(idx) {
                                     "  [Recommended]"
@@ -581,10 +603,10 @@ fn draw_model_details_popup(app: &mut LlamaLauncherApp, ctx: &egui::Context) {
 
                     ui.add_space(6.0);
 
-                    // Host Fit Verdict Banner for selected quant
+                    // Host Fit / Hybrid Offload Verdict Banner for selected quant
                     ui.horizontal_wrapped(|ui| {
-                        if !sel.is_mmproj && sel_fit != HostFit::Unknown {
-                            draw_host_fit_pill(ui, sel_fit, false);
+                        if !sel.is_mmproj && sel_tier != HybridOffloadTier::Unknown {
+                            draw_hybrid_tier_pill(ui, sel_tier, false);
                         }
                         if recommended_idx == Some(app.hf_ui.selected_quant_idx) {
                             draw_spec_badge(ui, "Recommended for Your PC", theme::ACCENT_GREEN);
@@ -611,7 +633,12 @@ fn draw_model_details_popup(app: &mut LlamaLauncherApp, ctx: &egui::Context) {
                         .default_open(false)
                         .show(ui, |ui| {
                             for (idx, it) in items.iter().enumerate() {
-                                let fit_i = hf::estimate_host_fit(it.total_bytes, host);
+                                let tier_i = hf::classify_hybrid_offload(
+                                    it.total_bytes,
+                                    is_moe,
+                                    active_b,
+                                    host,
+                                );
                                 ui.horizontal(|ui| {
                                     let col = if it.is_mmproj {
                                         theme::ACCENT_PURPLE
@@ -627,8 +654,9 @@ fn draw_model_details_popup(app: &mut LlamaLauncherApp, ctx: &egui::Context) {
                                                 app.hf_ui.selected_quant_idx = idx;
                                             }
                                             ui.weak(format_bytes(it.total_bytes));
-                                            if !it.is_mmproj && fit_i != HostFit::Unknown {
-                                                draw_host_fit_pill(ui, fit_i, false);
+                                            if !it.is_mmproj && tier_i != HybridOffloadTier::Unknown
+                                            {
+                                                draw_hybrid_tier_pill(ui, tier_i, false);
                                             }
                                         },
                                     );
@@ -726,29 +754,34 @@ fn draw_spec_badge(ui: &mut egui::Ui, label: &str, color: egui::Color32) {
         });
 }
 
-fn draw_host_fit_pill(ui: &mut egui::Ui, fit: HostFit, is_estimate: bool) {
-    let (label, color) = match fit {
-        HostFit::FullGpu => (
-            if is_estimate {
-                "Full GPU Offload (est.)"
-            } else {
-                "Full GPU Offload Possible"
-            },
-            theme::ACCENT_GREEN,
-        ),
-        HostFit::PartialGpu => (
-            if is_estimate {
-                "Partial GPU Offload (est.)"
-            } else {
-                "Partial GPU Offload Possible"
-            },
-            theme::ACCENT_CYAN,
-        ),
-        HostFit::CpuOnly => ("CPU / RAM Fit", theme::ACCENT_AMBER),
-        HostFit::TooLarge => ("Too Large for Host", theme::ACCENT_RED),
-        HostFit::Unknown => return,
+fn draw_hybrid_tier_pill(ui: &mut egui::Ui, tier: HybridOffloadTier, is_estimate: bool) {
+    if tier == HybridOffloadTier::Unknown {
+        return;
+    }
+    let color = match tier {
+        HybridOffloadTier::FullGpu => theme::ACCENT_GREEN,
+        HybridOffloadTier::MoeHybridFast | HybridOffloadTier::MoeSsdStream => theme::ACCENT_CYAN,
+        HybridOffloadTier::DenseHybridMild => theme::ACCENT_BLUE,
+        HybridOffloadTier::HybridSlow => theme::ACCENT_AMBER,
+        HybridOffloadTier::CpuOnly => theme::ACCENT_AMBER,
+        HybridOffloadTier::TooLarge => theme::ACCENT_RED,
+        HybridOffloadTier::Unknown => theme::TEXT_SECONDARY,
     };
-    draw_spec_badge(ui, label, color);
+    let label = tier.label(is_estimate);
+    let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30);
+    let stroke = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95);
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(label).size(10.5).color(color))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            )
+            .on_hover_text(tier.tooltip());
+        });
 }
 
 fn capability_color(cap: &str) -> egui::Color32 {
@@ -762,15 +795,20 @@ fn capability_color(cap: &str) -> egui::Color32 {
     }
 }
 
-fn format_host_spec_summary(host: HostSpec) -> String {
+fn format_host_spec_summary(host: HostSpec, physical_cores: usize) -> String {
     let vram_gb = host.vram_mib as f64 / 1024.0;
     let ram_gb = host.ram_mib as f64 / 1024.0;
+    let core_part = if physical_cores > 0 {
+        format!(" | {physical_cores}C")
+    } else {
+        String::new()
+    };
     if host.vram_mib > 0 && host.ram_mib > 0 {
-        format!("{vram_gb:.1} GB VRAM | {ram_gb:.0} GB RAM")
+        format!("{vram_gb:.1} GB VRAM | {ram_gb:.0} GB RAM{core_part}")
     } else if host.vram_mib > 0 {
-        format!("{vram_gb:.1} GB VRAM")
+        format!("{vram_gb:.1} GB VRAM{core_part}")
     } else if host.ram_mib > 0 {
-        format!("CPU Only | {ram_gb:.0} GB RAM")
+        format!("CPU Only | {ram_gb:.0} GB RAM{core_part}")
     } else {
         "Detecting hardware...".to_string()
     }

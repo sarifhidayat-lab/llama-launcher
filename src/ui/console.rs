@@ -33,8 +33,13 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 LaunchMode::Detached => "Detached",
                 LaunchMode::Managed => "Managed",
             };
+            let engine_tag = if inst.snapshot.record.backend == crate::model::RuntimeBackend::Magnitude {
+                "Magnitude"
+            } else {
+                "llama"
+            };
             theme::status_dot(ui, dot_color);
-            let label = format!(":{p} {} [{mode_tag}]", inst.snapshot.record.alias);
+            let label = format!(":{p} {} [{engine_tag} · {mode_tag}]", inst.snapshot.record.alias);
             if ui.selectable_label(selected, label).clicked() {
                 app.selected_console_port = Some(p);
             }
@@ -54,7 +59,11 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
     let reattached = inst.snapshot.reattached;
     let slots = inst.slots.clone();
     let connect_host = local_connect_host(&rec.host);
-    let endpoint = format!("http://{connect_host}:{}/v1", rec.port);
+    let endpoint = if rec.backend == crate::model::RuntimeBackend::Magnitude {
+        format!("http://{connect_host}:{}/inference/v1", rec.port)
+    } else {
+        format!("http://{connect_host}:{}/v1", rec.port)
+    };
     let webui_url = format!("http://{connect_host}:{}/", rec.port);
 
     let mut stop_clicked = false;
@@ -112,6 +121,23 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         {
             check_skills_clicked = true;
         }
+        if ui
+            .add_enabled(
+                status == InstanceStatus::Running,
+                egui::Button::new(
+                    egui::RichText::new(if app.quick_test_open {
+                        "Hide Test"
+                    } else {
+                        "Quick Test"
+                    })
+                    .color(theme::ACCENT_GREEN),
+                ),
+            )
+            .on_hover_text("Send a quick smoke-test prompt directly to this server and measure PP/TG speed")
+            .clicked()
+        {
+            app.quick_test_open = !app.quick_test_open;
+        }
         ui.separator();
         if ui
             .button(egui::RichText::new("Stop").color(theme::ACCENT_RED))
@@ -124,6 +150,57 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         }
         ui.checkbox(&mut app.console_autoscroll, "Auto-scroll");
     });
+
+    let mut run_quick_test = false;
+    let mut cancel_quick_test = false;
+    if app.quick_test_open && status == InstanceStatus::Running {
+        ui.add_space(4.0);
+        theme::glass_card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Prompt:");
+                let resp = ui.add_sized(
+                    [(ui.available_width() - 160.0).max(160.0), 22.0],
+                    egui::TextEdit::singleline(&mut app.quick_test_prompt)
+                        .hint_text("Type a quick test prompt..."),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    run_quick_test = true;
+                }
+                if app.quick_test_running {
+                    if ui
+                        .button(egui::RichText::new("Cancel").color(theme::ACCENT_RED))
+                        .clicked()
+                    {
+                        cancel_quick_test = true;
+                    }
+                } else if ui
+                    .button(egui::RichText::new("Send").color(theme::ACCENT_GREEN).strong())
+                    .clicked()
+                {
+                    run_quick_test = true;
+                }
+            });
+            if app.quick_test_running {
+                ui.weak("Waiting for response...");
+            } else if let Some(ref res) = app.quick_test_output {
+                match res {
+                    Ok(out) => {
+                        ui.colored_label(
+                            theme::ACCENT_CYAN,
+                            format!(
+                                "TG {:.1} t/s  |  PP {:.0} t/s  |  TTFT {:.0} ms  |  {} tok",
+                                out.tg_tps, out.pp_tps, out.ttft_ms, out.tokens
+                            ),
+                        );
+                        ui.label(&out.reply);
+                    }
+                    Err(e) => {
+                        ui.colored_label(theme::ACCENT_RED, format!("Quick Test error: {e}"));
+                    }
+                }
+            }
+        });
+    }
 
     ui.separator();
 
@@ -152,6 +229,23 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             });
     });
 
+    if cancel_quick_test {
+        if let Some(tok) = app.quick_test_cancel.take() {
+            tok.cancel();
+        }
+        app.quick_test_running = false;
+    }
+    if run_quick_test {
+        let api_key = app
+            .config
+            .models
+            .iter()
+            .flat_map(|m| m.profiles.iter())
+            .find(|p| p.id == rec.profile_id)
+            .map(|p| p.params.api_key.clone())
+            .unwrap_or_default();
+        app.trigger_quick_test(port, rec.host.clone(), rec.alias.clone(), api_key);
+    }
     if check_skills_clicked {
         app.trigger_skill_check(Some(port));
     }

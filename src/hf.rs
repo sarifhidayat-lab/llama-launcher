@@ -92,14 +92,33 @@ pub struct HfModelSummary {
     pub pipeline_tag: String,
     pub params_label: Option<String>,
     pub params_billions: Option<f32>,
+    pub active_params_billions: Option<f32>,
     pub arch_label: String,
     pub capabilities: Vec<String>,
+}
+
+impl HfModelSummary {
+    pub fn is_moe(&self) -> bool {
+        self.active_params_billions.is_some()
+            || self.capabilities.iter().any(|c| c.eq_ignore_ascii_case("MoE"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HostSpec {
     pub vram_mib: u32,
     pub ram_mib: u64,
+}
+
+/// Realistic OS-reserve RAM budget: leaves ~4.5 GiB for OS/browser/editor,
+/// capped at 88% of total RAM for large systems.
+pub fn usable_ram_mib(total_ram_mib: u64) -> u64 {
+    if total_ram_mib == 0 {
+        return 0;
+    }
+    let reserve_applied = total_ram_mib.saturating_sub(4608);
+    let pct_cap = (total_ram_mib as f64 * 0.88).round() as u64;
+    reserve_applied.min(pct_cap)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +134,7 @@ impl HostFit {
     pub fn badge_label(self) -> &'static str {
         match self {
             Self::FullGpu => "Full GPU Offload",
-            Self::PartialGpu => "Partial GPU Offload",
+            Self::PartialGpu => "Hybrid Offload",
             Self::CpuOnly => "CPU / RAM Fit",
             Self::TooLarge => "Too Large",
             Self::Unknown => "",
@@ -127,6 +146,197 @@ impl HostFit {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HybridOffloadTier {
+    /// Fits entirely inside GPU VRAM with compute/KV headroom.
+    FullGpu,
+    /// MoE model spilling inactive experts to RAM (-ngl 999 -ncmoe). Fast decode.
+    MoeHybridFast,
+    /// MoE model exceeding VRAM + usable RAM that passes the active-expert VRAM floor for Magnitude SSD streaming.
+    MoeSsdStream,
+    /// Dense model spilling <= 4.5 GiB of FFN weights to RAM (-ot FFN). Usable decode.
+    DenseHybridMild,
+    /// Heavy VRAM spill (> 4.5 GiB dense or very large MoE) that fits in VRAM + RAM. Slow decode.
+    HybridSlow,
+    /// No dedicated GPU; fits inside usable system RAM.
+    CpuOnly,
+    /// Exceeds realistic VRAM + usable RAM budget (would thrash SSD swap).
+    TooLarge,
+    Unknown,
+}
+
+impl HybridOffloadTier {
+    pub fn label(self, is_estimate: bool) -> &'static str {
+        match self {
+            Self::FullGpu => {
+                if is_estimate {
+                    "Full GPU (est.)"
+                } else {
+                    "Full GPU"
+                }
+            }
+            Self::MoeHybridFast => {
+                if is_estimate {
+                    "Hybrid Offload: MoE Fast (est.)"
+                } else {
+                    "Hybrid Offload: MoE Fast"
+                }
+            }
+            Self::MoeSsdStream => {
+                if is_estimate {
+                    "Hybrid Offload: SSD (Magnitude, est.)"
+                } else {
+                    "Hybrid Offload: SSD (Magnitude)"
+                }
+            }
+            Self::DenseHybridMild => {
+                if is_estimate {
+                    "Hybrid Offload: Mild (est.)"
+                } else {
+                    "Hybrid Offload: Mild"
+                }
+            }
+            Self::HybridSlow => {
+                if is_estimate {
+                    "Hybrid Offload: Slow (est.)"
+                } else {
+                    "Hybrid Offload: Slow"
+                }
+            }
+            Self::CpuOnly => "CPU / RAM Fit",
+            Self::TooLarge => "Too Large",
+            Self::Unknown => "",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::FullGpu => "Fits completely in GPU VRAM at Q4_K_M with room for KV cache.",
+            Self::MoeHybridFast => "MoE model: active experts stay in GPU VRAM while inactive experts sit in RAM (-ngl 999 -ncmoe). Practical coding speed.",
+            Self::MoeSsdStream => "MoE model exceeds VRAM + usable RAM, but active experts fit in VRAM. Magnitude CLI can stream cold experts from SSD.",
+            Self::DenseHybridMild => "Dense model with mild spill (<= 4.5 GiB). Auto-Configure offloads top FFN layers to RAM (-ot FFN) to avoid severe slowdown.",
+            Self::HybridSlow => "Exceeds VRAM by > 4.5 GiB. Fits in RAM, but expect slower token generation due to PCIe/RAM bandwidth limits.",
+            Self::CpuOnly => "No GPU detected; model fits in usable system RAM (with 4.5 GiB OS reserve).",
+            Self::TooLarge => "Exceeds VRAM + usable RAM budget (4.5 GiB OS reserve) at Q4_K_M. Would thrash SSD swap. Inspect Model Details for smaller quants.",
+            Self::Unknown => "Model size could not be estimated from repo metadata. Inspect Model Details for exact file sizes.",
+        }
+    }
+
+    pub fn is_hybrid(self) -> bool {
+        matches!(
+            self,
+            Self::MoeHybridFast | Self::MoeSsdStream | Self::DenseHybridMild | Self::HybridSlow
+        )
+    }
+
+    pub fn fits_pc(self) -> bool {
+        self.fits_pc_with_magnitude(false)
+    }
+
+    pub fn fits_pc_with_magnitude(self, mag_installed: bool) -> bool {
+        match self {
+            Self::TooLarge => false,
+            Self::MoeSsdStream => mag_installed,
+            _ => true,
+        }
+    }
+
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            Self::FullGpu => 0,
+            Self::MoeHybridFast => 1,
+            Self::MoeSsdStream => 2,
+            Self::DenseHybridMild => 3,
+            Self::HybridSlow => 4,
+            Self::CpuOnly => 5,
+            Self::Unknown => 6,
+            Self::TooLarge => 7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HfFitFilter {
+    All,
+    FitsMyPc,
+    HybridOffload,
+    FullGpuOnly,
+}
+
+impl HfFitFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::FitsMyPc => "Fits My PC",
+            Self::HybridOffload => "Hybrid Offload",
+            Self::FullGpuOnly => "Full GPU",
+        }
+    }
+
+    pub const ALL: [Self; 3] = [Self::FitsMyPc, Self::HybridOffload, Self::FullGpuOnly];
+}
+
+/// Classify Hybrid Offload feasibility for a specific GGUF file size using realistic OS-reserve RAM.
+pub fn classify_hybrid_offload(
+    size_bytes: u64,
+    is_moe: bool,
+    active_params_b: Option<f32>,
+    host: HostSpec,
+) -> HybridOffloadTier {
+    if size_bytes == 0 || (host.vram_mib == 0 && host.ram_mib == 0) {
+        return HybridOffloadTier::Unknown;
+    }
+    let est_needed_bytes = (size_bytes as f64) * 1.15;
+    let vram_bytes = (host.vram_mib as f64) * 1024.0 * 1024.0;
+    let usable_ram_bytes = (usable_ram_mib(host.ram_mib) as f64) * 1024.0 * 1024.0;
+
+    if host.vram_mib == 0 {
+        return if est_needed_bytes <= usable_ram_bytes {
+            HybridOffloadTier::CpuOnly
+        } else {
+            HybridOffloadTier::TooLarge
+        };
+    }
+
+    if est_needed_bytes <= vram_bytes * 0.92 {
+        return HybridOffloadTier::FullGpu;
+    }
+
+    if est_needed_bytes > vram_bytes * 0.85 + usable_ram_bytes {
+        if is_moe {
+            let floor_mib = crate::magnitude::estimated_active_vram_floor_mib(active_params_b);
+            if host.vram_mib >= floor_mib {
+                return HybridOffloadTier::MoeSsdStream;
+            }
+        }
+        return HybridOffloadTier::TooLarge;
+    }
+
+    let spill_bytes = (est_needed_bytes - vram_bytes * 0.85).max(0.0);
+    if is_moe {
+        // MoE is fast when active parameters are small (e.g. <= 8B active) and RAM holds inactive experts.
+        if active_params_b.map_or(true, |a| a <= 8.0) {
+            HybridOffloadTier::MoeHybridFast
+        } else {
+            HybridOffloadTier::HybridSlow
+        }
+    } else if spill_bytes <= 4.5 * 1024.0 * 1024.0 * 1024.0 {
+        HybridOffloadTier::DenseHybridMild
+    } else {
+        HybridOffloadTier::HybridSlow
+    }
+}
+
+/// Score a catalog card strictly at Q4_K_M (~0.62 GiB/B).
+/// Exact per-file fit (including Q3/Q2 quants) is shown inside Model Details.
+pub fn classify_model_hybrid_offload(m: &HfModelSummary, host: HostSpec) -> HybridOffloadTier {
+    let Some(b) = m.params_billions else {
+        return HybridOffloadTier::Unknown;
+    };
+    let est_q4_bytes = (b as f64 * 0.62 * 1024.0 * 1024.0 * 1024.0) as u64;
+    classify_hybrid_offload(est_q4_bytes, m.is_moe(), m.active_params_billions, host)
+}
+
 /// Evaluate how well a GGUF file size fits the user's GPU VRAM + System RAM.
 pub fn estimate_host_fit(size_bytes: u64, host: HostSpec) -> HostFit {
     if size_bytes == 0 || (host.vram_mib == 0 && host.ram_mib == 0) {
@@ -134,7 +344,7 @@ pub fn estimate_host_fit(size_bytes: u64, host: HostSpec) -> HostFit {
     }
     let est_needed_bytes = (size_bytes as f64) * 1.15;
     let vram_bytes = (host.vram_mib as f64) * 1024.0 * 1024.0;
-    let ram_budget_bytes = (host.ram_mib as f64) * 1024.0 * 1024.0 * 0.78;
+    let ram_budget_bytes = (usable_ram_mib(host.ram_mib) as f64) * 1024.0 * 1024.0;
 
     if host.vram_mib > 0 {
         if est_needed_bytes <= vram_bytes * 0.92 {
@@ -189,18 +399,30 @@ fn quant_quality_rank(quant: &str) -> i32 {
 
 /// Pick the best recommended quantization index for the user's host VRAM + RAM.
 pub fn pick_recommended_quant(items: &[HfGgufItem], host: HostSpec) -> Option<usize> {
+    pick_recommended_quant_with_moe(items, false, None, host)
+}
+
+pub fn pick_recommended_quant_with_moe(
+    items: &[HfGgufItem],
+    is_moe: bool,
+    active_params_b: Option<f32>,
+    host: HostSpec,
+) -> Option<usize> {
     let mut best: Option<(i32, usize)> = None;
     for (idx, it) in items.iter().enumerate() {
         if it.is_mmproj || it.total_bytes == 0 {
             continue;
         }
-        let fit = estimate_host_fit(it.total_bytes, host);
-        let fit_bonus = match fit {
-            HostFit::FullGpu => 1000,
-            HostFit::PartialGpu => 500,
-            HostFit::CpuOnly => 400,
-            HostFit::Unknown => 300,
-            HostFit::TooLarge => 0,
+        let tier = classify_hybrid_offload(it.total_bytes, is_moe, active_params_b, host);
+        let fit_bonus = match tier {
+            HybridOffloadTier::FullGpu => 1000,
+            HybridOffloadTier::MoeHybridFast => 700,
+            HybridOffloadTier::MoeSsdStream => 600,
+            HybridOffloadTier::DenseHybridMild => 550,
+            HybridOffloadTier::HybridSlow => 420,
+            HybridOffloadTier::CpuOnly => 350,
+            HybridOffloadTier::Unknown => 300,
+            HybridOffloadTier::TooLarge => 0,
         };
         let score = fit_bonus + quant_quality_rank(&it.quant_label);
         if best.is_none_or(|(bs, _)| score > bs) {
@@ -242,6 +464,14 @@ pub fn parse_model_params(name: &str) -> (Option<String>, Option<f32>) {
         }
     }
     (None, None)
+}
+
+/// Extract active parameter count in billions from a parsed label like `"35B-A3B"` -> `Some(3.0)`.
+pub fn parse_active_params_billions(params_label: Option<&str>) -> Option<f32> {
+    let lbl = params_label?;
+    let (_, after) = lbl.split_once("-A")?;
+    let num = after.strip_suffix('B')?;
+    num.parse::<f32>().ok().filter(|v| *v > 0.0)
 }
 
 fn infer_arch_and_capabilities(
@@ -701,6 +931,7 @@ pub async fn search_hf_gguf_models(
         let pipeline_tag = entry["pipeline_tag"].as_str().unwrap_or("").to_string();
 
         let (params_label, params_billions) = parse_model_params(&name);
+        let active_params_billions = parse_active_params_billions(params_label.as_deref());
         let (arch_label, capabilities) = infer_arch_and_capabilities(&name, &tags, &pipeline_tag);
 
         out.push(HfModelSummary {
@@ -714,6 +945,7 @@ pub async fn search_hf_gguf_models(
             pipeline_tag,
             params_label,
             params_billions,
+            active_params_billions,
             arch_label,
             capabilities,
         });
@@ -1237,7 +1469,7 @@ pub async fn download_file_parallel_resumable(
 
     // Emit initial progress immediately so resumed bytes show up right away
     {
-        let ratios = shared_state.lock().unwrap().chunk_ratios();
+        let ratios = shared_state.lock().unwrap_or_else(|e| e.into_inner()).chunk_ratios();
         let _ = tx.send(HfDownloadEvent::Progress {
             job_id: job_id.to_string(),
             file_label: file_label.to_string(),
@@ -1282,7 +1514,7 @@ pub async fn download_file_parallel_resumable(
                         last_sample = Instant::now();
                     }
                     let (ratios, snap_for_save) = {
-                        let st = rep_state.lock().unwrap();
+                        let st = rep_state.lock().unwrap_or_else(|e| e.into_inner());
                         let save = if last_save.elapsed() >= Duration::from_secs(1) {
                             last_save = Instant::now();
                             Some(st.clone())
@@ -1310,7 +1542,7 @@ pub async fn download_file_parallel_resumable(
 
     // Spawn one worker per incomplete chunk
     let chunk_indices: Vec<usize> = {
-        let st = shared_state.lock().unwrap();
+        let st = shared_state.lock().unwrap_or_else(|e| e.into_inner());
         st.chunks
             .iter()
             .filter(|c| !c.is_complete())
@@ -1364,7 +1596,7 @@ pub async fn download_file_parallel_resumable(
     let _ = reporter.await;
 
     // Always persist latest state before returning
-    let final_snap = shared_state.lock().unwrap().clone();
+    let final_snap = shared_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let _ = save_file_state(dest, &final_snap);
 
     if cancel.is_cancelled() {
@@ -1422,7 +1654,7 @@ async fn download_single_chunk(
             return Err("PAUSED".to_string());
         }
         let (range_start, range_end) = {
-            let st = shared_state.lock().unwrap();
+            let st = shared_state.lock().unwrap_or_else(|e| e.into_inner());
             let c = &st.chunks[chunk_idx];
             if c.is_complete() {
                 return Ok(());
@@ -1522,7 +1754,7 @@ async fn stream_chunk_once(
                         expected_remaining -= take as u64;
                         counter.fetch_add(take as u64, Ordering::Relaxed);
                         {
-                            let mut st = shared_state.lock().unwrap();
+                            let mut st = shared_state.lock().unwrap_or_else(|e| e.into_inner());
                             st.chunks[chunk_idx].downloaded += take as u64;
                         }
                         if expected_remaining == 0 {
@@ -1800,6 +2032,60 @@ mod tests {
         assert!(!clean.contains("FOLLOW | ALL MODELS"));
         assert!(clean.contains("# Title"));
         assert!(clean.contains("echo \"<keep>\""));
+    }
+
+    #[test]
+    fn hybrid_offload_classification_for_6gb_and_8gb_hosts() {
+        assert_eq!(parse_active_params_billions(Some("35B-A3B")), Some(3.0));
+        assert_eq!(parse_active_params_billions(Some("7B")), None);
+
+        // OS-reserve RAM budget: 16 GB -> 11.5 GB usable; 32 GB -> 27.5 GB; 64 GB -> 56.3 GB
+        assert_eq!(usable_ram_mib(16384), 11776);
+        assert_eq!(usable_ram_mib(32768), 28160);
+        assert_eq!(usable_ram_mib(65536), 57672);
+
+        let host_6_16 = HostSpec {
+            vram_mib: 6144,
+            ram_mib: 16384,
+        };
+        let host_8_32 = HostSpec {
+            vram_mib: 8192,
+            ram_mib: 32768,
+        };
+        let gib = 1024u64 * 1024 * 1024;
+
+        // 6 GB VRAM + 16 GB RAM: 4 GB fits GPU, 8 GB dense is mild spill, 13 GB dense is slow, 20 GB exceeds usable RAM
+        assert_eq!(
+            classify_hybrid_offload(4 * gib, false, None, host_6_16),
+            HybridOffloadTier::FullGpu
+        );
+        assert_eq!(
+            classify_hybrid_offload(8 * gib, false, None, host_6_16),
+            HybridOffloadTier::DenseHybridMild
+        );
+        assert_eq!(
+            classify_hybrid_offload(13 * gib, false, None, host_6_16),
+            HybridOffloadTier::HybridSlow
+        );
+        let moe_20g = classify_hybrid_offload(20 * gib, true, Some(3.0), host_6_16);
+        assert_eq!(moe_20g, HybridOffloadTier::MoeSsdStream);
+        assert!(moe_20g.is_hybrid());
+        assert!(!moe_20g.fits_pc_with_magnitude(false));
+        assert!(moe_20g.fits_pc_with_magnitude(true));
+        assert_eq!(
+            classify_hybrid_offload(20 * gib, false, None, host_6_16),
+            HybridOffloadTier::TooLarge
+        );
+
+        // 8 GB VRAM + 32 GB RAM: 35B-A3B MoE (~19 GiB Q4) is MoeHybridFast
+        assert_eq!(
+            classify_hybrid_offload(19 * gib, true, Some(3.0), host_8_32),
+            HybridOffloadTier::MoeHybridFast
+        );
+        assert_eq!(
+            classify_hybrid_offload(19 * gib, false, None, host_8_32),
+            HybridOffloadTier::HybridSlow
+        );
     }
 
     #[test]

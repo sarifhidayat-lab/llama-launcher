@@ -142,6 +142,99 @@ pub fn register_profile_to_opencode(
     ))
 }
 
+/// Register a profile in OpenCode matching either the unified Router (`:8000/v1`)
+/// or Direct Magnitude (`:10100/inference/v1`) with the exact discovered model ID.
+pub fn register_profile_to_opencode_with_options(
+    opencode_path: &Path,
+    model: &ModelEntry,
+    profile: &LaunchProfile,
+    backend: crate::model::RuntimeBackend,
+    router_port: Option<u16>,
+    magnitude_model_id: Option<&str>,
+) -> Result<String, String> {
+    if router_port.is_none() && backend != crate::model::RuntimeBackend::Magnitude {
+        return register_profile_to_opencode(opencode_path, model, profile);
+    }
+
+    let mut root: Value = if opencode_path.exists() {
+        let raw = fs::read_to_string(opencode_path)
+            .map_err(|e| format!("Failed to read {}: {e}", opencode_path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid JSON in {}: {e}", opencode_path.display()))?
+    } else {
+        json!({ "$schema": "https://opencode.ai/config.json" })
+    };
+
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| "opencode.json root must be a JSON object".to_string())?;
+    let providers = obj
+        .entry("providers".to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| "'providers' in opencode.json is not an object".to_string())?;
+
+    let (pkey, pname, base_url, model_key) = if let Some(rp) = router_port {
+        (
+            format!("llamacpp-router-{rp}"),
+            format!("llama-launcher Router (:{rp})"),
+            format!("http://127.0.0.1:{rp}/v1"),
+            effective_alias(model, profile),
+        )
+    } else {
+        let mid = magnitude_model_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = profile.params.magnitude.model_id_override.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            })
+            .unwrap_or_else(|| model.name.clone());
+        (
+            "magnitude-local".to_string(),
+            "Magnitude CLI (Local :10100)".to_string(),
+            format!("http://127.0.0.1:{}/inference/v1", crate::magnitude::MAGNITUDE_PORT),
+            mid,
+        )
+    };
+
+    let block = providers
+        .entry(pkey.clone())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("'providers.{pkey}' is not an object"))?;
+
+    block.insert("name".to_string(), json!(pname));
+    block.insert(
+        "package".to_string(),
+        json!("@opencode/ai/providers/openai-compatible"),
+    );
+    block.insert("settings".to_string(), json!({ "baseURL": base_url }));
+
+    let models = block
+        .entry("models".to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("'providers.{pkey}.models' is not an object"))?;
+
+    let output_limit = profile.params.opencode_output_limit.max(1024);
+    models.insert(
+        model_key.clone(),
+        json!({
+            "name": format!("{} ({})", model.name, profile.name),
+            "limit": {
+                "context": profile.params.context_size,
+                "output": output_limit
+            },
+            "tool_call": true,
+            "reasoning": profile.params.reasoning_format != ReasoningFormat::None
+        }),
+    );
+
+    write_opencode_json(opencode_path, &root)?;
+    Ok(format!("Registered {pkey}/{model_key} ({base_url}) in OpenCode"))
+}
+
 /// Non-destructively unregister a model alias from any `providers.llamacpp*` block in `opencode.json`.
 /// Removes a provider block only if no models remain under it; preserves all other providers & MCP servers.
 pub fn unregister_model_from_opencode(opencode_path: &Path, alias: &str) -> Result<String, String> {

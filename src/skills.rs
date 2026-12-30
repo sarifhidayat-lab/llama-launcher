@@ -973,6 +973,7 @@ fn encode_github_query(s: &str) -> String {
 pub async fn fetch_online_skills(
     source: OnlineSkillSource,
     query: &str,
+    github_token: Option<&str>,
 ) -> Result<Vec<OnlineSkillItem>, String> {
     let http = reqwest::Client::builder()
         .user_agent("llama-launcher/0.1 (skills-catalog)")
@@ -980,24 +981,65 @@ pub async fn fetch_online_skills(
         .build()
         .map_err(|e| format!("HTTP error: {e}"))?;
 
+    let env_tok = std::env::var("GITHUB_TOKEN").ok();
+    let effective_tok = github_token
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_tok.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()));
+
     if let Some(owner_repo) = source.repo() {
-        let tree_url =
-            format!("https://api.github.com/repos/{owner_repo}/git/trees/HEAD?recursive=1");
-        let resp = http
-            .get(&tree_url)
-            .send()
-            .await
-            .map_err(|e| format!("GitHub API request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "GitHub API returned HTTP {} for {owner_repo}",
-                resp.status()
-            ));
+        let cache_file = crate::store::app_data_dir().join(format!(
+            "gh_skills_{}.json",
+            owner_repo.replace('/', "_")
+        ));
+        let mut cached_val: Option<Value> = None;
+        if let Ok(meta) = tokio::fs::metadata(&cache_file).await {
+            if let Ok(modified) = meta.modified() {
+                if modified
+                    .elapsed()
+                    .is_ok_and(|age| age < std::time::Duration::from_secs(600))
+                {
+                    if let Ok(raw) = tokio::fs::read_to_string(&cache_file).await {
+                        cached_val = serde_json::from_str(&raw).ok();
+                    }
+                }
+            }
         }
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+
+        let val = if let Some(v) = cached_val {
+            v
+        } else {
+            let tree_url =
+                format!("https://api.github.com/repos/{owner_repo}/git/trees/HEAD?recursive=1");
+            let mut req = http.get(&tree_url);
+            if let Some(tok) = effective_tok {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("GitHub API request failed: {e}"))?;
+            if resp.status().as_u16() == 403 {
+                return Err(format!(
+                    "GitHub API rate limit (403) for {owner_repo}. Set an optional GitHub Token in Settings."
+                ));
+            }
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "GitHub API returned HTTP {} for {owner_repo}",
+                    resp.status()
+                ));
+            }
+            let raw_text = resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed reading GitHub JSON: {e}"))?;
+            let parsed: Value =
+                serde_json::from_str(&raw_text).map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+            let _ = tokio::fs::write(&cache_file, &raw_text).await;
+            parsed
+        };
+
         let tree = val["tree"]
             .as_array()
             .ok_or_else(|| "Unexpected GitHub tree response".to_string())?;
@@ -1024,11 +1066,20 @@ pub async fn fetch_online_skills(
         "https://api.github.com/search/repositories?q={}&sort=stars&order=desc&per_page=24",
         encode_github_query(&search_expr)
     );
-    let resp = http
-        .get(&url)
+    let mut req = http.get(&url);
+    if let Some(tok) = effective_tok {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("GitHub search failed: {e}"))?;
+    if resp.status().as_u16() == 403 {
+        return Err(
+            "GitHub Search rate limit (403). Add an optional GitHub Token in Settings."
+                .to_string(),
+        );
+    }
     if !resp.status().is_success() {
         return Err(format!("GitHub Search returned HTTP {}", resp.status()));
     }
@@ -1719,6 +1770,80 @@ pub fn extract_props_system_message(props_json: &Value) -> Option<String> {
                 .and_then(|v| v.as_str())
                 .map(String::from)
         })
+}
+
+/// Run skill verification adapted for the active runtime backend.
+/// On `Magnitude`, skips `llama-server`-specific `/props` and MCP injection checks and
+/// notes that skills load through the coding agent's skills folder.
+pub async fn verify_skills_loaded_for_backend(
+    active_slugs: &[String],
+    all_skills: &[SkillEntry],
+    running_server: Option<(String, u16)>,
+    backend: crate::model::RuntimeBackend,
+    target: InstallTarget,
+    opencode_json_path: &Path,
+    project_dir: Option<&Path>,
+) -> SkillVerificationReport {
+    if backend != crate::model::RuntimeBackend::Magnitude {
+        return verify_skills_loaded(
+            active_slugs,
+            all_skills,
+            running_server,
+            target,
+            opencode_json_path,
+            project_dir,
+        )
+        .await;
+    }
+
+    let mut report = verify_skills_loaded(
+        active_slugs,
+        all_skills,
+        None,
+        target,
+        opencode_json_path,
+        project_dir,
+    )
+    .await;
+
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_default();
+    let mag_up = crate::magnitude::probe_magnitude_http(&http).await;
+
+    // Replace layers 2 and 3 (llama-server specific) with Magnitude-appropriate notes
+    if report.layers.len() >= 3 {
+        report.layers[1] = SkillCheckLayer {
+            title: "2. Magnitude Server (/inference/v1/models)".to_string(),
+            status: if mag_up {
+                SkillCheckStatus::Pass
+            } else {
+                SkillCheckStatus::Warn
+            },
+            summary: if mag_up {
+                "Magnitude daemon reachable on :10100".to_string()
+            } else {
+                "Magnitude daemon not currently running".to_string()
+            },
+            items: vec![SkillCheckItem {
+                label: "Skills delivery".to_string(),
+                status: SkillCheckStatus::Pass,
+                detail: "Magnitude does not use llama-server /props; coding agents load skills directly from their skills folder.".to_string(),
+            }],
+        };
+        report.layers[2] = SkillCheckLayer {
+            title: "3. llama-server MCP Injection".to_string(),
+            status: SkillCheckStatus::Pass,
+            summary: "Skipped for Magnitude backend".to_string(),
+            items: vec![SkillCheckItem {
+                label: "MCP /props check".to_string(),
+                status: SkillCheckStatus::Pass,
+                detail: "Not applicable to Magnitude CLI runtime.".to_string(),
+            }],
+        };
+    }
+    report
 }
 
 /// Run a comprehensive 4-layer verification proving active skills are loaded across:

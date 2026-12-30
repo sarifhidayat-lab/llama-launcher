@@ -2,14 +2,19 @@
 
 mod benchmark;
 mod cli;
+mod clients;
 mod gguf;
 mod hardware;
 mod hf;
+mod magnitude;
 mod model;
 mod opencode;
+mod proxy;
+mod readiness;
 mod server;
 mod skills;
 mod store;
+mod tray;
 mod ui;
 mod updater;
 
@@ -47,17 +52,17 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    // Headless CLI companion mode: `list`, `status`, `launch <query>`, `stop <port|all>`, `help`
+    // Headless CLI companion mode: `list`, `status`, `launch <query>`, `stop <port|all>`, `router`, `help`
     if let Some(code) = cli::try_run_cli(&cli_args) {
         std::process::exit(code);
     }
 
     let config = store::load_config();
 
-    // Lean 2-thread Tokio runtime for all async I/O, process monitoring, and benchmarks
+    // 4-thread Tokio runtime so proxy streaming, log tailing, and downloads never starve
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .build()
             .expect("Failed to start tokio runtime"),
@@ -85,23 +90,54 @@ fn main() -> eframe::Result<()> {
             ui::theme::apply_liquid_glass_theme(&cc.egui_ctx);
             let egui_ctx = cc.egui_ctx.clone();
 
+            // Helper to probe devices, build number, and CLI capabilities off the main command loop
+            let spawn_binary_probe =
+                |rt_handle: &Arc<tokio::runtime::Runtime>,
+                 exe: std::path::PathBuf,
+                 tx: mpsc::Sender<HardwareEvent>,
+                 ctx: egui::Context| {
+                    rt_handle.spawn(async move {
+                        let (devs, build, caps) = tokio::join!(
+                            hardware::list_llama_devices(&exe),
+                            updater::detect_local_build(&exe),
+                            hardware::probe_llama_capabilities(&exe),
+                        );
+                        let _ = tx.try_send(HardwareEvent::Devices(devs));
+                        let _ = tx.try_send(HardwareEvent::LocalBuild(build));
+                        let _ = tx.try_send(HardwareEvent::Capabilities(caps));
+                        ctx.request_repaint();
+                    });
+                };
+
+            // Initial non-blocking probe
+            spawn_binary_probe(
+                &rt,
+                config.llama_server_path.clone(),
+                hw_tx.clone(),
+                egui_ctx.clone(),
+            );
+            {
+                let mag_override = config.magnitude_path.clone();
+                let tx_mag = hw_tx.clone();
+                let ctx_mag = egui_ctx.clone();
+                rt.spawn(async move {
+                    let exe = magnitude::detect_magnitude_binary(mag_override.as_deref());
+                    let caps = magnitude::probe_magnitude(exe.as_deref()).await;
+                    let _ = tx_mag.try_send(HardwareEvent::MagnitudeCaps(caps));
+                    ctx_mag.request_repaint();
+                });
+            }
+
             // 1. Spawn InstanceManager actor + startup re-attach for detached servers
-            let initial_exe = config.llama_server_path.clone();
             let hw_tx_dev = hw_tx.clone();
             let ctx_mgr = egui_ctx.clone();
+            let rt_for_probe = rt.clone();
             rt.spawn(async move {
                 let ctx_rep = ctx_mgr.clone();
                 let mut mgr = server::InstanceManager::new(srv_tx, exit_tx, move || {
                     ctx_rep.request_repaint()
                 });
                 mgr.reattach_detached().await;
-
-                // Initial device & build check
-                let devs = hardware::list_llama_devices(&initial_exe).await;
-                let build = updater::detect_local_build(&initial_exe).await;
-                let _ = hw_tx_dev.try_send(HardwareEvent::Devices(devs));
-                let _ = hw_tx_dev.try_send(HardwareEvent::LocalBuild(build));
-                ctx_mgr.request_repaint();
 
                 loop {
                     tokio::select! {
@@ -118,6 +154,7 @@ fn main() -> eframe::Result<()> {
                                     mode,
                                     webui_config_path,
                                     mcp_config_path,
+                                    caps,
                                 } => {
                                     if let Err(e) = mgr
                                         .launch(
@@ -127,7 +164,21 @@ fn main() -> eframe::Result<()> {
                                             mode,
                                             webui_config_path.as_deref(),
                                             mcp_config_path.as_deref(),
+                                            Some(&caps),
                                         )
+                                        .await
+                                    {
+                                        mgr.emit_error(e);
+                                    }
+                                }
+                                AppCommand::LaunchMagnitude {
+                                    mag_exe,
+                                    model,
+                                    profile,
+                                    mode,
+                                } => {
+                                    if let Err(e) = mgr
+                                        .launch_magnitude(&mag_exe, &model, &profile, mode)
                                         .await
                                     {
                                         mgr.emit_error(e);
@@ -143,11 +194,31 @@ fn main() -> eframe::Result<()> {
                                     }
                                 }
                                 AppCommand::RefreshDevices { llama_exe } => {
-                                    let devs = hardware::list_llama_devices(&llama_exe).await;
-                                    let build = updater::detect_local_build(&llama_exe).await;
-                                    let _ = hw_tx_dev.try_send(HardwareEvent::Devices(devs));
-                                    let _ = hw_tx_dev.try_send(HardwareEvent::LocalBuild(build));
-                                    ctx_mgr.request_repaint();
+                                    let tx = hw_tx_dev.clone();
+                                    let ctx = ctx_mgr.clone();
+                                    rt_for_probe.spawn(async move {
+                                        let (devs, build, caps) = tokio::join!(
+                                            hardware::list_llama_devices(&llama_exe),
+                                            updater::detect_local_build(&llama_exe),
+                                            hardware::probe_llama_capabilities(&llama_exe),
+                                        );
+                                        let _ = tx.try_send(HardwareEvent::Devices(devs));
+                                        let _ = tx.try_send(HardwareEvent::LocalBuild(build));
+                                        let _ = tx.try_send(HardwareEvent::Capabilities(caps));
+                                        ctx.request_repaint();
+                                    });
+                                }
+                                AppCommand::RefreshMagnitude { mag_override } => {
+                                    let tx = hw_tx_dev.clone();
+                                    let ctx = ctx_mgr.clone();
+                                    rt_for_probe.spawn(async move {
+                                        let exe = magnitude::detect_magnitude_binary(
+                                            mag_override.as_deref(),
+                                        );
+                                        let caps = magnitude::probe_magnitude(exe.as_deref()).await;
+                                        let _ = tx.try_send(HardwareEvent::MagnitudeCaps(caps));
+                                        ctx.request_repaint();
+                                    });
                                 }
                                 AppCommand::ShutdownManaged => {
                                     mgr.shutdown_managed_only();
@@ -159,37 +230,89 @@ fn main() -> eframe::Result<()> {
                 }
             });
 
-            // 2. Spawn low-frequency GPU VRAM + System RAM poller (every 2.5s; only repaints on change)
+            // 2. Spawn on-demand hardware & Hybrid Offload telemetry poller.
+            // Performs ONE startup snapshot (GPU + RAM), then sleeps at 0% CPU on `Notify`
+            // whenever the Resource Monitor is closed/hidden/off.
+            let monitor_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let monitor_interval_ms = Arc::new(std::sync::atomic::AtomicU64::new(
+                config.monitor_interval_ms.clamp(1000, 10_000),
+            ));
+            let monitor_notify = Arc::new(tokio::sync::Notify::new());
+            let monitor_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
             let ctx_hw = egui_ctx.clone();
+            let mon_active = monitor_active.clone();
+            let mon_interval = monitor_interval_ms.clone();
+            let mon_notify = monitor_notify.clone();
+            let mon_pid = monitor_pid.clone();
             rt.spawn(async move {
-                let mut last_gpu_sig: Option<Vec<u32>> = None;
-                let mut last_ram_used: Option<u64> = None;
-                let mut interval = tokio::time::interval(Duration::from_millis(2500));
+                // One-shot startup snapshot for Status Bar, HF catalog & Auto-Configure
+                let init_gpus = hardware::query_gpus().await;
+                let init_ram = hardware::query_system_ram_async().await;
+                let _ = hw_tx.try_send(HardwareEvent::Gpus(init_gpus));
+                let _ = hw_tx.try_send(HardwareEvent::Ram(init_ram));
+                ctx_hw.request_repaint();
+
+                let mut prev_disk: Option<(hardware::DiskIoSample, std::time::Instant)> = None;
+
                 loop {
-                    interval.tick().await;
+                    if !mon_active.load(std::sync::atomic::Ordering::Acquire) {
+                        prev_disk = None;
+                        // Sleep indefinitely at 0% CPU until the monitor is opened & enabled
+                        mon_notify.notified().await;
+                        continue;
+                    }
+
+                    let pid = mon_pid.load(std::sync::atomic::Ordering::Acquire);
                     let gpus = hardware::query_gpus().await;
-                    let ram = hardware::query_system_ram();
-                    let gpu_sig: Vec<u32> = gpus.iter().map(|g| g.used_mib).collect();
-                    let ram_used = ram.as_ref().map(|r| r.used_mib / 64); // bucket to 64 MiB to avoid jitter repaints
-                    let mut changed = false;
-                    if last_gpu_sig.as_ref() != Some(&gpu_sig) {
-                        last_gpu_sig = Some(gpu_sig);
-                        let _ = hw_tx.try_send(HardwareEvent::Gpus(gpus));
-                        changed = true;
-                    }
-                    if last_ram_used != ram_used {
-                        last_ram_used = ram_used;
-                        let _ = hw_tx.try_send(HardwareEvent::Ram(ram));
-                        changed = true;
-                    }
-                    if changed {
-                        ctx_hw.request_repaint();
+                    let ram = hardware::query_system_ram_async().await;
+                    let now = std::time::Instant::now();
+                    let disk_now = hardware::query_disk_io_counters();
+                    let disk_rates = match (&prev_disk, &disk_now) {
+                        (Some((p, pt)), Some(n)) => {
+                            let elapsed = now.duration_since(*pt).as_secs_f32();
+                            hardware::DiskIoRates::from_delta(*p, *n, elapsed)
+                        }
+                        _ => hardware::DiskIoRates::default(),
+                    };
+                    prev_disk = disk_now.map(|s| (s, now));
+                    let proc_rss_mib = if pid > 0 {
+                        hardware::query_process_rss_mib(pid)
+                    } else {
+                        None
+                    };
+
+                    let _ = hw_tx.try_send(HardwareEvent::Telemetry {
+                        gpus,
+                        ram,
+                        disk: disk_rates,
+                        process_rss_mib: proc_rss_mib,
+                    });
+                    ctx_hw.request_repaint();
+
+                    let sleep_ms = mon_interval
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .clamp(1000, 10_000);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                        _ = mon_notify.notified() => {}
                     }
                 }
             });
 
             Ok(Box::new(LlamaLauncherApp::new(
-                config, rt, cmd_tx, srv_rx, bench_tx, bench_rx, hw_rx, egui_ctx,
+                config,
+                rt,
+                cmd_tx,
+                srv_rx,
+                bench_tx,
+                bench_rx,
+                hw_rx,
+                egui_ctx,
+                monitor_active,
+                monitor_interval_ms,
+                monitor_notify,
+                monitor_pid,
             )))
         }),
     )

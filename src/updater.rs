@@ -35,6 +35,7 @@ pub enum DownloadEvent {
     },
     Status(String),
     LlamaInstalled(LlamaInstallation),
+    MagnitudeInstalled(PathBuf),
     Error(String),
     Cancelled,
 }
@@ -49,17 +50,19 @@ pub fn llama_binary_name() -> &'static str {
 
 /// Detect local `llama-server` build number from `--version` (e.g. "build 13171") or folder name.
 pub async fn detect_local_build(llama_exe: &Path) -> Option<u32> {
-    if llama_exe.exists() {
-        let mut cmd = tokio::process::Command::new(llama_exe);
+    if let Some(resolved) = crate::hardware::resolve_executable(llama_exe) {
+        let mut cmd = tokio::process::Command::new(&resolved);
         cmd.arg("--version");
-        if let Some(dir) = llama_exe.parent() {
+        if let Some(dir) = crate::hardware::executable_dir(&resolved) {
             cmd.current_dir(dir);
             apply_shared_lib_env_tokio(&mut cmd, dir);
         }
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        if let Ok(out) = cmd.output().await {
+        if let Ok(Ok(out)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await
+        {
             let text = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -243,48 +246,89 @@ fn parse_release_value(val: &serde_json::Value) -> LlamaReleaseInfo {
 }
 
 /// Fetch the latest `ggml-org/llama.cpp` release containing prebuilt binaries for this OS/arch.
-/// Uses `/releases?per_page=12` (instead of `/releases/latest`) because `bNNNNN` binary builds
-/// are published as prereleases and partial CI uploads may temporarily lack platform assets.
-pub async fn fetch_latest_llama_release() -> Result<LlamaReleaseInfo, String> {
+/// Supports an optional GitHub token (or `GITHUB_TOKEN` env var) and a 10-minute local cache
+/// to avoid unauthenticated GitHub API rate limits (60 req/hr).
+pub async fn fetch_latest_llama_release(
+    github_token: Option<&str>,
+    force_refresh: bool,
+) -> Result<LlamaReleaseInfo, String> {
+    let cache_path = crate::store::app_data_dir().join("github_release_cache.json");
+    if !force_refresh {
+        if let Ok(meta) = tokio::fs::metadata(&cache_path).await {
+            if let Ok(modified) = meta.modified() {
+                if modified
+                    .elapsed()
+                    .is_ok_and(|age| age < std::time::Duration::from_secs(600))
+                {
+                    if let Ok(raw) = tokio::fs::read_to_string(&cache_path).await {
+                        if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                            if let Some(info) = pick_release_from_list(&list) {
+                                return Ok(info);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let http = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let resp = http
-        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12")
+    let mut req = http.get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12");
+    let env_tok = std::env::var("GITHUB_TOKEN").ok();
+    let effective_tok = github_token
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_tok.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()));
+    if let Some(tok) = effective_tok {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("GitHub request failed: {e}"))?;
 
     if resp.status().as_u16() == 403 {
-        return Err("GitHub API rate limit exceeded (403). Try again later.".to_string());
+        return Err(
+            "GitHub API rate limit exceeded (403). Add an optional GitHub Token in Settings or try again later."
+                .to_string(),
+        );
     }
     if !resp.status().is_success() {
         return Err(format!("GitHub API returned HTTP {}", resp.status()));
     }
 
-    let list: Vec<serde_json::Value> = resp
-        .json()
+    let raw_text = resp
+        .text()
         .await
-        .map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+        .map_err(|e| format!("Failed reading GitHub response: {e}"))?;
+    let list: Vec<serde_json::Value> =
+        serde_json::from_str(&raw_text).map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+    let _ = tokio::fs::write(&cache_path, &raw_text).await;
 
+    pick_release_from_list(&list).ok_or_else(|| "No releases found in ggml-org/llama.cpp".to_string())
+}
+
+fn pick_release_from_list(list: &[serde_json::Value]) -> Option<LlamaReleaseInfo> {
     let mut fallback: Option<LlamaReleaseInfo> = None;
-    for val in &list {
+    for val in list {
         if val["draft"].as_bool() == Some(true) {
             continue;
         }
         let info = parse_release_value(val);
         if !info.assets.is_empty() {
-            return Ok(info);
+            return Some(info);
         }
         if fallback.is_none() {
             fallback = Some(info);
         }
     }
-
-    fallback.ok_or_else(|| "No releases found in ggml-org/llama.cpp".to_string())
+    fallback
 }
 
 async fn stream_download(
@@ -599,11 +643,285 @@ pub async fn download_and_install_llama_asset(
             perms.set_mode(0o755);
             let _ = std::fs::set_permissions(&exe_path, perms);
         }
+        let bench_name = if cfg!(windows) {
+            "llama-bench.exe"
+        } else {
+            "llama-bench"
+        };
+        if let Some(bench_path) = find_binary_recursive(&dest_dir, bench_name, 0) {
+            if let Ok(meta) = std::fs::metadata(&bench_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&bench_path, perms);
+            }
+        }
     }
 
     let label = format!("{tag} ({})", asset.backend);
     let inst = LlamaInstallation::new(label, exe_path, tag, asset.backend);
     let _ = tx.send(DownloadEvent::LlamaInstalled(inst));
+    repaint();
+}
+
+#[derive(Debug, Clone)]
+pub struct MagnitudeReleaseInfo {
+    pub tag_name: String,
+    #[allow(dead_code)]
+    pub html_url: String,
+    pub cli_asset: Option<ReleaseAsset>,
+    pub engine_asset: Option<ReleaseAsset>,
+}
+
+/// Match `magnitude-cli-<os>-<arch>*.tar.gz|.zip` and `magnitude-acn-<os>-<arch>*.tar.gz|.zip`
+/// for the specified OS (`windows`/`linux`/`macos`) and arch (`x86_64`/`aarch64`).
+pub fn match_magnitude_assets_for_platform(
+    all: &[ReleaseAsset],
+    target_os: &str,
+    target_arch: &str,
+) -> (Option<ReleaseAsset>, Option<ReleaseAsset>) {
+    let os_tok = match target_os {
+        "macos" => "darwin",
+        "windows" => "windows",
+        _ => "linux",
+    };
+    let arch_tok = match target_arch {
+        "aarch64" => "arm64",
+        _ => "x64",
+    };
+    let matches_plat = |name: &str, prefix: &str| -> bool {
+        let low = name.to_ascii_lowercase();
+        let is_arch = low.ends_with(".tar.gz") || low.ends_with(".tgz") || low.ends_with(".zip");
+        is_arch && low.starts_with(prefix) && low.contains(os_tok) && low.contains(arch_tok)
+    };
+    let cli = all
+        .iter()
+        .find(|a| matches_plat(&a.name, "magnitude-cli-"))
+        .cloned();
+    let engine = all
+        .iter()
+        .find(|a| matches_plat(&a.name, "magnitude-acn-"))
+        .cloned();
+    (cli, engine)
+}
+
+pub async fn fetch_latest_magnitude_release(
+    github_token: Option<&str>,
+    force_refresh: bool,
+) -> Result<MagnitudeReleaseInfo, String> {
+    let cache_path = crate::store::app_data_dir().join("magnitude_release_cache.json");
+    if !force_refresh {
+        if let Ok(meta) = tokio::fs::metadata(&cache_path).await {
+            if let Ok(modified) = meta.modified() {
+                if modified
+                    .elapsed()
+                    .is_ok_and(|age| age < std::time::Duration::from_secs(600))
+                {
+                    if let Ok(raw) = tokio::fs::read_to_string(&cache_path).await {
+                        if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                            if let Some(info) = pick_magnitude_release(&list) {
+                                return Ok(info);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let http = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let mut req = http.get("https://api.github.com/repos/magnitudedev/magnitude/releases?per_page=8");
+    let env_tok = std::env::var("GITHUB_TOKEN").ok();
+    let effective_tok = github_token
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_tok.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()));
+    if let Some(tok) = effective_tok {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GitHub request failed: {e}"))?;
+    if resp.status().as_u16() == 403 {
+        return Err(
+            "GitHub API rate limit exceeded (403). Add an optional GitHub Token in Settings or try again later."
+                .to_string(),
+        );
+    }
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+    let raw_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading GitHub response: {e}"))?;
+    let list: Vec<serde_json::Value> =
+        serde_json::from_str(&raw_text).map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+    let _ = tokio::fs::write(&cache_path, &raw_text).await;
+    pick_magnitude_release(&list)
+        .ok_or_else(|| "No compatible Magnitude CLI release found for this platform".to_string())
+}
+
+fn pick_magnitude_release(list: &[serde_json::Value]) -> Option<MagnitudeReleaseInfo> {
+    for val in list {
+        if val["draft"].as_bool() == Some(true) {
+            continue;
+        }
+        let tag_name = val["tag_name"].as_str().unwrap_or("latest").to_string();
+        let html_url = val["html_url"]
+            .as_str()
+            .unwrap_or("https://github.com/magnitudedev/magnitude/releases")
+            .to_string();
+        let mut all_assets = Vec::new();
+        if let Some(arr) = val["assets"].as_array() {
+            for item in arr {
+                let (Some(name), Some(url)) =
+                    (item["name"].as_str(), item["browser_download_url"].as_str())
+                else {
+                    continue;
+                };
+                all_assets.push(ReleaseAsset {
+                    name: name.to_string(),
+                    download_url: url.to_string(),
+                    size_bytes: item["size"].as_u64().unwrap_or(0),
+                    backend: "magnitude".to_string(),
+                });
+            }
+        }
+        let (cli_asset, engine_asset) = match_magnitude_assets_for_platform(
+            &all_assets,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        );
+        if cli_asset.is_some() && engine_asset.is_some() {
+            return Some(MagnitudeReleaseInfo {
+                tag_name,
+                html_url,
+                cli_asset,
+                engine_asset,
+            });
+        }
+    }
+    None
+}
+
+pub async fn download_and_install_magnitude(
+    info: MagnitudeReleaseInfo,
+    binaries_root: PathBuf,
+    cancel: CancellationToken,
+    tx: mpsc::UnboundedSender<DownloadEvent>,
+    repaint: impl Fn() + Send + Sync + 'static,
+) {
+    let (Some(cli_asset), Some(engine_asset)) = (info.cli_asset, info.engine_asset) else {
+        let _ = tx.send(DownloadEvent::Error(
+            "Magnitude release is missing CLI or engine archive for this platform.".to_string(),
+        ));
+        repaint();
+        return;
+    };
+
+    let http = match reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(DownloadEvent::Error(format!("HTTP error: {e}")));
+            repaint();
+            return;
+        }
+    };
+
+    let safe_tag = info.tag_name.replace(['@', '/', '\\', ' '], "-");
+    let dest_dir = binaries_root.join(format!("magnitude-{safe_tag}"));
+
+    for asset in [&cli_asset, &engine_asset] {
+        let archive_path = binaries_root.join(&asset.name);
+        let _ = tx.send(DownloadEvent::Status(format!("Downloading {}...", asset.name)));
+        repaint();
+        if let Err(e) = stream_download(
+            &http,
+            &asset.download_url,
+            &archive_path,
+            None,
+            &asset.name,
+            &cancel,
+            &tx,
+            &repaint,
+        )
+        .await
+        {
+            let ev = if e == "CANCELLED" {
+                DownloadEvent::Cancelled
+            } else {
+                DownloadEvent::Error(e)
+            };
+            let _ = tx.send(ev);
+            repaint();
+            return;
+        }
+        let _ = tx.send(DownloadEvent::Status(format!("Extracting {}...", asset.name)));
+        repaint();
+        if let Err(e) = extract_archive(&archive_path, &dest_dir).await {
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            let _ = tx.send(DownloadEvent::Error(e));
+            repaint();
+            return;
+        }
+        let _ = tokio::fs::remove_file(&archive_path).await;
+    }
+
+    let cli_name = crate::magnitude::magnitude_binary_name();
+    let eng_name = crate::magnitude::magnitude_engine_name();
+    let Some(cli_path) = find_binary_recursive(&dest_dir, cli_name, 0) else {
+        let _ = tx.send(DownloadEvent::Error(format!(
+            "{cli_name} not found inside extracted archive"
+        )));
+        repaint();
+        return;
+    };
+    let engine_path = find_binary_recursive(&dest_dir, eng_name, 0);
+    if engine_path.is_none() {
+        let _ = tx.send(DownloadEvent::Error(format!(
+            "{eng_name} engine binary not found inside extracted archive"
+        )));
+        repaint();
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [Some(&cli_path), engine_path.as_ref()].into_iter().flatten() {
+            if let Ok(meta) = std::fs::metadata(p) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(p, perms);
+            }
+        }
+    }
+
+    let _ = crate::magnitude::ensure_auto_update_disabled();
+
+    // Post-extract smoke check to confirm CLI executes cleanly
+    let _ = tx.send(DownloadEvent::Status("Verifying Magnitude CLI...".into()));
+    repaint();
+    if let Err(e) = crate::magnitude::run_cli_capture(&cli_path, &["--version"], 5).await {
+        let _ = tx.send(DownloadEvent::Error(format!(
+            "Magnitude smoke check failed: {e}"
+        )));
+        repaint();
+        return;
+    }
+
+    let _ = tx.send(DownloadEvent::MagnitudeInstalled(cli_path));
     repaint();
 }
 
@@ -659,5 +977,34 @@ mod tests {
         let mac = filter_assets_for_platform(&all, "macos", "aarch64");
         assert_eq!(mac.len(), 1);
         assert_eq!(mac[0].backend, "metal");
+    }
+
+    #[test]
+    fn matches_magnitude_cli_and_engine_assets_by_platform() {
+        let mk = |name: &str| ReleaseAsset {
+            name: name.to_string(),
+            download_url: format!("https://example.com/{name}"),
+            size_bytes: 100,
+            backend: "magnitude".to_string(),
+        };
+        let all = vec![
+            mk("magnitude-cli-linux-x64-gnu.tar.gz"),
+            mk("magnitude-acn-linux-x64-gnu.tar.gz"),
+            mk("magnitude-cli-darwin-arm64.tar.gz"),
+            mk("magnitude-acn-darwin-arm64.tar.gz"),
+            mk("magnitude-cli-windows-x64-msvc.tar.gz"),
+            mk("magnitude-acn-windows-x64-msvc.tar.gz"),
+        ];
+        let (cli, eng) = match_magnitude_assets_for_platform(&all, "linux", "x86_64");
+        assert_eq!(cli.unwrap().name, "magnitude-cli-linux-x64-gnu.tar.gz");
+        assert_eq!(eng.unwrap().name, "magnitude-acn-linux-x64-gnu.tar.gz");
+
+        let (cli_m, eng_m) = match_magnitude_assets_for_platform(&all, "macos", "aarch64");
+        assert_eq!(cli_m.unwrap().name, "magnitude-cli-darwin-arm64.tar.gz");
+        assert_eq!(eng_m.unwrap().name, "magnitude-acn-darwin-arm64.tar.gz");
+
+        let (cli_w, eng_w) = match_magnitude_assets_for_platform(&all, "windows", "x86_64");
+        assert_eq!(cli_w.unwrap().name, "magnitude-cli-windows-x64-msvc.tar.gz");
+        assert_eq!(eng_w.unwrap().name, "magnitude-acn-windows-x64-msvc.tar.gz");
     }
 }

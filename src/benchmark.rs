@@ -74,6 +74,8 @@ pub fn build_coding_prompt(target_k: u32) -> String {
 
 #[derive(Debug, Clone)]
 pub struct BenchmarkGrid {
+    pub ctx_8k: bool,
+    pub ctx_16k: bool,
     pub ctx_32k: bool,
     pub ctx_48k: bool,
     pub ctx_64k: bool,
@@ -82,11 +84,16 @@ pub struct BenchmarkGrid {
     pub kv_q8_q4: bool,
     pub kv_q4: bool,
     pub spec_none: bool,
+    pub spec_ngram_cache: bool,
     pub spec_mtp_3: bool,
     pub spec_mtp_5: bool,
     pub spec_mtp_7: bool,
     pub ub_512: bool,
     pub ub_1024: bool,
+    pub sweep_ncmoe: bool,
+    /// Use sibling `llama-bench` by default for 3x-5x faster raw kernel sweeps (pp512/tg128).
+    /// Disable to run HTTP sweeps testing MTP / NgramCache / TTFT.
+    pub use_llama_bench: bool,
     pub max_gen_tokens: u32,
     pub prompt_target_k: u32,
 }
@@ -101,6 +108,8 @@ impl BenchmarkGrid {
     /// Focused sweep covering safe baseline (no MTP), asymmetric KV, and high-leverage knobs.
     pub fn quick_preset() -> Self {
         Self {
+            ctx_8k: false,
+            ctx_16k: false,
             ctx_32k: true,
             ctx_48k: false,
             ctx_64k: true,
@@ -109,11 +118,14 @@ impl BenchmarkGrid {
             kv_q8_q4: true,
             kv_q4: false,
             spec_none: true,
+            spec_ngram_cache: false,
             spec_mtp_3: false,
             spec_mtp_5: true,
             spec_mtp_7: false,
             ub_512: true,
             ub_1024: false,
+            sweep_ncmoe: false,
+            use_llama_bench: true,
             max_gen_tokens: 256,
             prompt_target_k: 2,
         }
@@ -121,6 +133,8 @@ impl BenchmarkGrid {
 
     pub fn full_preset() -> Self {
         Self {
+            ctx_8k: false,
+            ctx_16k: true,
             ctx_32k: true,
             ctx_48k: true,
             ctx_64k: true,
@@ -129,18 +143,37 @@ impl BenchmarkGrid {
             kv_q8_q4: true,
             kv_q4: true,
             spec_none: true,
+            spec_ngram_cache: true,
             spec_mtp_3: true,
             spec_mtp_5: true,
             spec_mtp_7: true,
             ub_512: true,
             ub_1024: true,
+            sweep_ncmoe: false,
+            use_llama_bench: true,
             max_gen_tokens: 256,
             prompt_target_k: 2,
         }
     }
 
     pub fn expand(&self, base: &ServerParams) -> Vec<(String, ServerParams)> {
+        self.expand_for_model(base, None)
+    }
+
+    /// Expand benchmark matrix while auto-skipping MTP when `meta` confirms the model lacks MTP heads,
+    /// scoping out speculative modes when `use_llama_bench` is enabled, and optionally sweeping `-ncmoe` for MoE.
+    pub fn expand_for_model(
+        &self,
+        base: &ServerParams,
+        meta: Option<&crate::gguf::GgufMetadata>,
+    ) -> Vec<(String, ServerParams)> {
         let mut ctxs = Vec::new();
+        if self.ctx_8k {
+            ctxs.push((8192u32, "8K"));
+        }
+        if self.ctx_16k {
+            ctxs.push((16384u32, "16K"));
+        }
         if self.ctx_32k {
             ctxs.push((32768u32, "32K"));
         }
@@ -149,6 +182,14 @@ impl BenchmarkGrid {
         }
         if self.ctx_64k {
             ctxs.push((65536u32, "64K"));
+        }
+        if self.use_llama_bench {
+            // llama-bench sweeps raw kernel knobs (pp512/tg128) independently of context length
+            if let Some(&first) = ctxs.first() {
+                ctxs = vec![first];
+            } else {
+                ctxs = vec![(base.context_size.max(4096), "Base")];
+            }
         }
 
         let mut kvs = Vec::new();
@@ -166,17 +207,30 @@ impl BenchmarkGrid {
         }
 
         let mut specs = Vec::new();
-        if self.spec_none {
-            specs.push((SpecType::None, 0u32, "NoMTP"));
-        }
-        if self.spec_mtp_3 {
-            specs.push((SpecType::DraftMtp, 3u32, "MTP3"));
-        }
-        if self.spec_mtp_5 {
-            specs.push((SpecType::DraftMtp, 5u32, "MTP5"));
-        }
-        if self.spec_mtp_7 {
-            specs.push((SpecType::DraftMtp, 7u32, "MTP7"));
+        if self.use_llama_bench {
+            specs.push((SpecType::None, 0u32, "Kernel"));
+        } else {
+            let allow_mtp = meta.map_or(true, |m| m.supports_mtp());
+            if self.spec_none {
+                specs.push((SpecType::None, 0u32, "NoMTP"));
+            }
+            if self.spec_ngram_cache {
+                specs.push((SpecType::NgramCache, 0u32, "Ngram"));
+            }
+            if allow_mtp {
+                if self.spec_mtp_3 {
+                    specs.push((SpecType::DraftMtp, 3u32, "MTP3"));
+                }
+                if self.spec_mtp_5 {
+                    specs.push((SpecType::DraftMtp, 5u32, "MTP5"));
+                }
+                if self.spec_mtp_7 {
+                    specs.push((SpecType::DraftMtp, 7u32, "MTP7"));
+                }
+            }
+            if specs.is_empty() && (self.spec_mtp_3 || self.spec_mtp_5 || self.spec_mtp_7) {
+                specs.push((SpecType::None, 0u32, "NoMTP"));
+            }
         }
 
         let mut ubs = Vec::new();
@@ -187,22 +241,37 @@ impl BenchmarkGrid {
             ubs.push(1024u32);
         }
 
+        let ncmoe_opts: Vec<(Option<u32>, String)> =
+            if self.sweep_ncmoe && meta.is_some_and(|m| m.is_moe()) {
+                let layers = meta.and_then(|m| m.block_count).unwrap_or(32).max(4);
+                vec![
+                    (None, String::new()),
+                    (Some((layers / 4).max(1)), format!("_ncmoe{}", (layers / 4).max(1))),
+                    (Some((layers / 2).max(1)), format!("_ncmoe{}", (layers / 2).max(1))),
+                ]
+            } else {
+                vec![(base.n_cpu_moe, String::new())]
+            };
+
         let mut out = Vec::new();
         for &(ctx, ctx_lbl) in &ctxs {
             for &(ctk, ctv, kv_lbl) in &kvs {
                 for &(spec, nmax, spec_lbl) in &specs {
                     for &ub in &ubs {
-                        let mut p = base.clone();
-                        p.context_size = ctx;
-                        p.parallel_slots = 1;
-                        p.flash_attn = FlashAttn::On;
-                        p.cache_type_k = ctk;
-                        p.cache_type_v = ctv;
-                        p.spec_type = spec;
-                        p.spec_draft_n_max = nmax;
-                        p.ubatch_size = ub;
-                        let label = format!("{ctx_lbl}_{kv_lbl}_{spec_lbl}_ub{ub}");
-                        out.push((label, p));
+                        for (ncmoe, nc_tag) in &ncmoe_opts {
+                            let mut p = base.clone();
+                            p.context_size = ctx;
+                            p.parallel_slots = 1;
+                            p.flash_attn = FlashAttn::On;
+                            p.cache_type_k = ctk;
+                            p.cache_type_v = ctv;
+                            p.spec_type = spec;
+                            p.spec_draft_n_max = nmax;
+                            p.ubatch_size = ub;
+                            p.n_cpu_moe = *ncmoe;
+                            let label = format!("{ctx_lbl}_{kv_lbl}_{spec_lbl}_ub{ub}{nc_tag}");
+                            out.push((label, p));
+                        }
                     }
                 }
             }
@@ -342,30 +411,230 @@ fn detect_vram_spill(stderr_lines: &VecDeque<String>, expected_gpu_layers: i32) 
     false
 }
 
+/// Parse `llama-bench -o json` output array extracting `(pp_tps, tg_tps)`.
+pub fn parse_llama_bench_json(json_str: &str) -> Result<(f64, f64), String> {
+    let trimmed = json_str.trim();
+    let start = trimmed.find('[').ok_or_else(|| "No JSON array in llama-bench output".to_string())?;
+    let val: serde_json::Value = serde_json::from_str(&trimmed[start..])
+        .map_err(|e| format!("Invalid llama-bench JSON: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "llama-bench output is not a JSON array".to_string())?;
+    let mut pp_tps = 0.0_f64;
+    let mut tg_tps = 0.0_f64;
+    for row in arr {
+        let n_prompt = row.get("n_prompt").and_then(|v| v.as_u64()).unwrap_or(0);
+        let n_gen = row.get("n_gen").and_then(|v| v.as_u64()).unwrap_or(0);
+        let avg_ts = row.get("avg_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if n_prompt > 0 && n_gen == 0 {
+            pp_tps = avg_ts;
+        } else if n_gen > 0 && n_prompt == 0 {
+            tg_tps = avg_ts;
+        }
+    }
+    if pp_tps <= 0.0 && tg_tps <= 0.0 {
+        return Err("llama-bench JSON contained no valid pp/tg rows".to_string());
+    }
+    Ok((pp_tps, tg_tps))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_llama_bench(
+    bench_exe: &Path,
+    model_path: &Path,
+    label: &str,
+    params: &ServerParams,
+    original_port: u16,
+    cancel: &CancellationToken,
+) -> BenchmarkRunResult {
+    let mut restored_params = params.clone();
+    restored_params.port = original_port;
+
+    let mut args = vec![
+        "-m".to_string(),
+        model_path.to_string_lossy().to_string(),
+        "-o".to_string(),
+        "json".to_string(),
+        "-p".to_string(),
+        "512".to_string(),
+        "-n".to_string(),
+        "128".to_string(),
+        "-r".to_string(),
+        "2".to_string(),
+        "-ngl".to_string(),
+        params.gpu_layers.to_string(),
+        "-ub".to_string(),
+        params.ubatch_size.to_string(),
+        "-fa".to_string(),
+        if params.flash_attn == FlashAttn::On {
+            "1".to_string()
+        } else {
+            "0".to_string()
+        },
+        "-ctk".to_string(),
+        params.cache_type_k.as_str().to_string(),
+        "-ctv".to_string(),
+        params.cache_type_v.as_str().to_string(),
+    ];
+    if let Some(t) = params.threads {
+        if t > 0 {
+            args.push("-t".to_string());
+            args.push(t.to_string());
+        }
+    }
+    if let Some(nc) = params.n_cpu_moe {
+        if nc > 0 {
+            args.push("-ncmoe".to_string());
+            args.push(nc.to_string());
+        }
+    }
+    if !params.override_tensor.trim().is_empty() {
+        args.push("-ot".to_string());
+        args.push(params.override_tensor.trim().to_string());
+    }
+
+    let mut cmd = tokio::process::Command::new(bench_exe);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if params.strict_vram {
+        cmd.env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
+    }
+    if let Some(dir) = hardware::executable_dir(bench_exe) {
+        cmd.current_dir(dir);
+        hardware::apply_shared_lib_env_tokio(&mut cmd, dir);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let start = Instant::now();
+    let child_out = tokio::select! {
+        _ = cancel.cancelled() => {
+            return BenchmarkRunResult {
+                label: label.to_string(),
+                params: restored_params,
+                status: BenchmarkRunStatus::Failed("Cancelled".into()),
+                metrics: None,
+                score: 0.0,
+                stderr_tail: None,
+            };
+        }
+        res = cmd.output() => res,
+    };
+
+    let out = match child_out {
+        Ok(o) => o,
+        Err(e) => {
+            return BenchmarkRunResult {
+                label: label.to_string(),
+                params: restored_params,
+                status: BenchmarkRunStatus::Failed(format!("llama-bench spawn failed: {e}")),
+                metrics: None,
+                score: 0.0,
+                stderr_tail: None,
+            };
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return BenchmarkRunResult {
+            label: label.to_string(),
+            params: restored_params,
+            status: BenchmarkRunStatus::Failed(format!("llama-bench exited ({})", out.status)),
+            metrics: None,
+            score: 0.0,
+            stderr_tail: Some(stderr.trim().to_string()).filter(|s| !s.is_empty()),
+        };
+    }
+
+    match parse_llama_bench_json(&stdout) {
+        Ok((pp_tps, tg_tps)) => {
+            let gpu = hardware::query_gpu_vram().await;
+            let (vram_used, vram_free) = gpu.map(|g| (g.used_mib, g.free_mib)).unwrap_or((0, 0));
+            let metrics = BenchmarkMetrics {
+                pp_tps,
+                tg_tps,
+                ttft_ms: if pp_tps > 0.0 {
+                    (512.0 / pp_tps) * 1000.0
+                } else {
+                    0.0
+                },
+                vram_used_mib: vram_used,
+                vram_free_mib: vram_free,
+                draft_acc_pct: 0.0,
+                wall_s: start.elapsed().as_secs_f64(),
+                timestamp: Utc::now().format("%Y-%m-%d %H:%M").to_string(),
+                prompt_n: 512,
+                predicted_n: 128,
+                vram_spill_suspected: false,
+            };
+            BenchmarkRunResult {
+                label: label.to_string(),
+                params: restored_params,
+                status: BenchmarkRunStatus::Ok,
+                metrics: Some(metrics),
+                score: 0.0,
+                stderr_tail: None,
+            }
+        }
+        Err(e) => BenchmarkRunResult {
+            label: label.to_string(),
+            params: restored_params,
+            status: BenchmarkRunStatus::Failed(e),
+            metrics: None,
+            score: 0.0,
+            stderr_tail: Some(stderr.trim().to_string()).filter(|s| !s.is_empty()),
+        },
+    }
+}
+
 pub async fn run_benchmark_sweep(
     llama_exe: PathBuf,
+    llama_bench_override: Option<PathBuf>,
     model_path: PathBuf,
     base_params: ServerParams,
+    meta: Option<crate::gguf::GgufMetadata>,
     grid: BenchmarkGrid,
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<BenchEvent>,
     repaint: impl Fn() + Send + Sync + 'static,
 ) {
     let repaint = Arc::new(repaint);
-    let candidates = grid.expand(&base_params);
+    let bench_exe = if grid.use_llama_bench {
+        hardware::find_sibling_llama_bench(&llama_exe, llama_bench_override.as_deref())
+    } else {
+        None
+    };
+    let effective_grid = {
+        let mut g = grid.clone();
+        if g.use_llama_bench && bench_exe.is_none() {
+            g.use_llama_bench = false;
+        }
+        g
+    };
+    let candidates = effective_grid.expand_for_model(&base_params, meta.as_ref());
     let total = candidates.len();
     let _ = tx.send(BenchEvent::Started { total });
-    let _ = tx.send(BenchEvent::LogLine(format!(
-        "[bench] Starting sweep: {total} config(s) | prompt={}K | max_gen={} | port=:{BENCH_TEMP_PORT}",
-        grid.prompt_target_k, grid.max_gen_tokens
-    )));
+    if let Some(ref b) = bench_exe {
+        let _ = tx.send(BenchEvent::LogLine(format!(
+            "[bench] Fast llama-bench mode ({}): {total} config(s) | pp512 / tg128",
+            b.display()
+        )));
+    } else {
+        let _ = tx.send(BenchEvent::LogLine(format!(
+            "[bench] Starting HTTP sweep: {total} config(s) | prompt={}K | max_gen={} | port=:{BENCH_TEMP_PORT}",
+            effective_grid.prompt_target_k, effective_grid.max_gen_tokens
+        )));
+    }
     repaint();
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .build()
         .unwrap_or_default();
-    let prompt = build_coding_prompt(grid.prompt_target_k);
+    let prompt = build_coding_prompt(effective_grid.prompt_target_k);
 
     for (idx, (label, mut candidate)) in candidates.into_iter().enumerate() {
         if cancel.is_cancelled() {
@@ -381,7 +650,7 @@ pub async fn run_benchmark_sweep(
             current_label: label.clone(),
         });
         let _ = tx.send(BenchEvent::LogLine(format!(
-            "[{}/{}] Launching {label} (ctx={}, kv={}/{}, spec={}, ub={})",
+            "[{}/{}] Running {label} (ctx={}, kv={}/{}, spec={}, ub={})",
             idx + 1,
             total,
             candidate.context_size,
@@ -396,22 +665,27 @@ pub async fn run_benchmark_sweep(
         candidate.port = BENCH_TEMP_PORT;
         candidate.host = "127.0.0.1".to_string();
 
-        let res = run_single_candidate(
-            &llama_exe,
-            &model_path,
-            idx + 1,
-            total,
-            &label,
-            &candidate,
-            original_port,
-            grid.max_gen_tokens,
-            &prompt,
-            &http,
-            &cancel,
-            &tx,
-            &repaint,
-        )
-        .await;
+        let res = if let Some(ref b_exe) = bench_exe {
+            run_single_llama_bench(b_exe, &model_path, &label, &candidate, original_port, &cancel)
+                .await
+        } else {
+            run_single_candidate(
+                &llama_exe,
+                &model_path,
+                idx + 1,
+                total,
+                &label,
+                &candidate,
+                original_port,
+                effective_grid.max_gen_tokens,
+                &prompt,
+                &http,
+                &cancel,
+                &tx,
+                &repaint,
+            )
+            .await
+        };
 
         let summary_line = match (&res.status, &res.metrics) {
             (BenchmarkRunStatus::Failed(err), _) => {
@@ -480,13 +754,27 @@ async fn run_single_candidate(
     let mut restored_params = params.clone();
     restored_params.port = original_port;
 
+    let Some(resolved_exe) = hardware::resolve_executable(llama_exe) else {
+        return BenchmarkRunResult {
+            label: label.to_string(),
+            params: restored_params,
+            status: BenchmarkRunStatus::Failed(format!(
+                "llama-server not found: {}",
+                llama_exe.display()
+            )),
+            metrics: None,
+            score: 0.0,
+            stderr_tail: None,
+        };
+    };
+
     let args = params.to_cli_args(model_path);
-    let mut cmd = tokio::process::Command::new(llama_exe);
+    let mut cmd = tokio::process::Command::new(&resolved_exe);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if let Some(dir) = llama_exe.parent() {
+    if let Some(dir) = hardware::executable_dir(&resolved_exe) {
         cmd.current_dir(dir);
         hardware::apply_shared_lib_env_tokio(&mut cmd, dir);
     }
@@ -551,7 +839,7 @@ async fn run_single_candidate(
         if let Ok(Some(status)) = child.try_wait() {
             tokio::time::sleep(Duration::from_millis(80)).await;
             let (err_msg, tail) = {
-                let buf = stderr_ring.lock().unwrap();
+                let buf = stderr_ring.lock().unwrap_or_else(|e| e.into_inner());
                 let summary = pick_error_line(&buf)
                     .map(|l| format!("Exited ({status}): {}", truncate_chars(&l, 60)))
                     .unwrap_or_else(|| format!("Exited early ({status})"));
@@ -576,7 +864,7 @@ async fn run_single_candidate(
     if !ready {
         let _ = child.kill().await;
         let _ = child.wait().await;
-        let tail = summarize_stderr(&stderr_ring.lock().unwrap());
+        let tail = summarize_stderr(&stderr_ring.lock().unwrap_or_else(|e| e.into_inner()));
         return BenchmarkRunResult {
             label: label.to_string(),
             params: restored_params,
@@ -648,7 +936,7 @@ async fn run_single_candidate(
     let gpu = hardware::query_gpu_vram().await;
     let (vram_used, vram_free) = gpu.map(|g| (g.used_mib, g.free_mib)).unwrap_or((0, 0));
     let (vram_spill_suspected, stderr_tail) = {
-        let buf = stderr_ring.lock().unwrap();
+        let buf = stderr_ring.lock().unwrap_or_else(|e| e.into_inner());
         (
             detect_vram_spill(&buf, params.gpu_layers),
             summarize_stderr(&buf),
@@ -737,6 +1025,367 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Grid configuration for benchmarking a profile on the Magnitude CLI runtime.
+#[derive(Debug, Clone)]
+pub struct MagnitudeBenchmarkGrid {
+    pub ctx_32k: bool,
+    pub ctx_64k: bool,
+    pub ctx_128k: bool,
+    pub drafter_auto: bool,
+    pub drafter_none: bool,
+    /// Opt-in comparison against a llama-server baseline (unchecked by default).
+    pub compare_llama_baseline: bool,
+    pub max_gen_tokens: u32,
+    pub prompt_target_k: u32,
+}
+
+impl Default for MagnitudeBenchmarkGrid {
+    fn default() -> Self {
+        Self {
+            ctx_32k: true,
+            ctx_64k: true,
+            ctx_128k: false,
+            drafter_auto: true,
+            drafter_none: true,
+            compare_llama_baseline: false,
+            max_gen_tokens: 128,
+            prompt_target_k: 2,
+        }
+    }
+}
+
+impl MagnitudeBenchmarkGrid {
+    pub fn expand(&self, base: &ServerParams) -> Vec<(String, ServerParams)> {
+        let mut ctxs = Vec::new();
+        if self.ctx_32k {
+            ctxs.push("32k");
+        }
+        if self.ctx_64k {
+            ctxs.push("64k");
+        }
+        if self.ctx_128k {
+            ctxs.push("128k");
+        }
+        if ctxs.is_empty() {
+            ctxs.push("32k");
+        }
+
+        let mut drafters = Vec::new();
+        if self.drafter_auto {
+            drafters.push("auto");
+        }
+        if self.drafter_none {
+            drafters.push("none");
+        }
+        if drafters.is_empty() {
+            drafters.push("auto");
+        }
+
+        let mut out = Vec::new();
+        for ctx in &ctxs {
+            for dr in &drafters {
+                let mut p = base.clone();
+                p.runtime = crate::model::RuntimeBackend::Magnitude;
+                p.magnitude.context = (*ctx).to_string();
+                p.magnitude.drafter = (*dr).to_string();
+                let dr_lbl = if *dr == "none" { "NoDraft" } else { "AutoDraft" };
+                out.push((format!("Mag_{}_{}", ctx.to_ascii_uppercase(), dr_lbl), p));
+            }
+        }
+        out
+    }
+}
+
+/// Append a unique per-run nonce so Magnitude's prefix cache does not produce inflated PP t/s.
+pub fn build_coding_prompt_with_nonce(target_k: u32, run_idx: usize) -> String {
+    format!(
+        "# bench_run_id: {run_idx}\n{}",
+        build_coding_prompt(target_k)
+    )
+}
+
+/// Compute (ttft_ms, pp_tps, tg_tps) from streaming timestamps and token counts.
+pub fn compute_streaming_metrics(
+    ttft_ms: f64,
+    total_ms: f64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> (f64, f64, f64) {
+    let ttft_s = (ttft_ms / 1000.0).max(0.001);
+    let decode_s = ((total_ms - ttft_ms) / 1000.0).max(0.001);
+    let pp_tps = if prompt_tokens > 0 {
+        prompt_tokens as f64 / ttft_s
+    } else {
+        0.0
+    };
+    let tg_tps = if completion_tokens > 0 {
+        completion_tokens as f64 / decode_s
+    } else {
+        0.0
+    };
+    (ttft_ms, pp_tps, tg_tps)
+}
+
+/// Run a streaming OpenAI-compatible benchmark sweep against Magnitude CLI (`:10100`).
+pub async fn run_magnitude_benchmark_sweep(
+    mag_exe: PathBuf,
+    model_path: PathBuf,
+    base_params: ServerParams,
+    grid: MagnitudeBenchmarkGrid,
+    cancel: CancellationToken,
+    tx: mpsc::UnboundedSender<BenchEvent>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let configs = grid.expand(&base_params);
+    let total = configs.len();
+    let emit = |ev: BenchEvent| {
+        let _ = tx.send(ev);
+        repaint();
+    };
+    emit(BenchEvent::Started { total });
+
+    if crate::magnitude::probe_magnitude_http(&reqwest::Client::new()).await {
+        emit(BenchEvent::LogLine(
+            "An external Magnitude daemon is already running on :10100. Quit it first to run benchmarks.".to_string(),
+        ));
+        emit(BenchEvent::Finished { cancelled: true });
+        return;
+    }
+
+    let model_dir = model_path.parent().unwrap_or_else(|| Path::new("."));
+    let _ = crate::magnitude::ensure_folder_registered(&mag_exe, model_dir).await;
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .build()
+        .unwrap_or_default();
+
+    for (idx, (label, params)) in configs.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            emit(BenchEvent::Finished { cancelled: true });
+            return;
+        }
+        emit(BenchEvent::Progress {
+            index: idx,
+            total,
+            current_label: label.clone(),
+        });
+
+        let mut cmd = tokio::process::Command::new(&mag_exe);
+        cmd.arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let Ok(mut child) = cmd.spawn() else {
+            let res = BenchmarkRunResult {
+                label,
+                params,
+                status: BenchmarkRunStatus::Failed("Failed to spawn magnitude serve".into()),
+                metrics: None,
+                score: 0.0,
+                stderr_tail: None,
+            };
+            emit(BenchEvent::RowFinished(res));
+            continue;
+        };
+
+        let mut ready = false;
+        let start_wait = Instant::now();
+        while start_wait.elapsed() < Duration::from_secs(45) {
+            if cancel.is_cancelled() {
+                let _ = child.kill().await;
+                emit(BenchEvent::Finished { cancelled: true });
+                return;
+            }
+            if crate::magnitude::probe_magnitude_http(&http).await {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+
+        if !ready {
+            let _ = child.kill().await;
+            let res = BenchmarkRunResult {
+                label,
+                params,
+                status: BenchmarkRunStatus::Failed("Magnitude daemon timed out on :10100".into()),
+                metrics: None,
+                score: 0.0,
+                stderr_tail: None,
+            };
+            emit(BenchEvent::RowFinished(res));
+            continue;
+        }
+
+        let model_id = match crate::magnitude::resolve_magnitude_model_id(
+            &mag_exe,
+            &model_path,
+            params.magnitude.model_id_override.as_str(),
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = child.kill().await;
+                let res = BenchmarkRunResult {
+                    label,
+                    params,
+                    status: BenchmarkRunStatus::Failed(e),
+                    metrics: None,
+                    score: 0.0,
+                    stderr_tail: None,
+                };
+                emit(BenchEvent::RowFinished(res));
+                continue;
+            }
+        };
+
+        let _ = crate::magnitude::apply_memory_and_model_settings(&mag_exe, &model_id, &params.magnitude).await;
+        let load_res = tokio::time::timeout(
+            Duration::from_secs(crate::magnitude::MAGNITUDE_LOAD_TIMEOUT_SECS),
+            crate::magnitude::load_model(&mag_exe, &model_id),
+        )
+        .await
+        .unwrap_or_else(|_| Err("Timed out loading model in Magnitude".to_string()));
+        if let Err(e) = load_res {
+            let _ = child.kill().await;
+            let res = BenchmarkRunResult {
+                label,
+                params,
+                status: BenchmarkRunStatus::Failed(e),
+                metrics: None,
+                score: 0.0,
+                stderr_tail: None,
+            };
+            emit(BenchEvent::RowFinished(res));
+            continue;
+        }
+
+        let prompt = build_coding_prompt_with_nonce(grid.prompt_target_k, idx + 1);
+        let url = format!(
+            "http://127.0.0.1:{}/inference/v1/chat/completions",
+            crate::magnitude::MAGNITUDE_PORT
+        );
+        let body = json!({
+            "model": model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": grid.max_gen_tokens,
+            "temperature": 0.0,
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        });
+
+        let req_start = Instant::now();
+        let mut ttft_ms: Option<f64> = None;
+        let mut prompt_n: u64 = 0;
+        let mut predicted_n: u64 = 0;
+        let mut run_err: Option<String> = None;
+
+        match http.post(&url).json(&body).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                use futures_util::StreamExt;
+                let mut stream = resp.bytes_stream();
+                let mut buf = String::new();
+                while let Some(chunk_res) = stream.next().await {
+                    if cancel.is_cancelled() {
+                        let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
+                        let _ = child.kill().await;
+                        emit(BenchEvent::Finished { cancelled: true });
+                        return;
+                    }
+                    match chunk_res {
+                        Ok(bytes) => {
+                            buf.push_str(&String::from_utf8_lossy(&bytes));
+                            while let Some(pos) = buf.find('\n') {
+                                let line = buf[..pos].trim().to_string();
+                                buf.drain(..=pos);
+                                if let Some(data) = line.strip_prefix("data:") {
+                                    let data = data.trim();
+                                    if data == "[DONE]" || data.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                                        if ttft_ms.is_none()
+                                            && v.pointer("/choices/0/delta/content")
+                                                .and_then(|c| c.as_str())
+                                                .is_some_and(|s| !s.is_empty())
+                                        {
+                                            ttft_ms = Some(req_start.elapsed().as_secs_f64() * 1000.0);
+                                        }
+                                        if let Some(u) = v.get("usage") {
+                                            if let Some(pt) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
+                                                prompt_n = pt;
+                                            }
+                                            if let Some(ct) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
+                                                predicted_n = ct;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            run_err = Some(format!("Stream error: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(resp) => {
+                run_err = Some(format!("HTTP {}", resp.status()));
+            }
+            Err(e) => {
+                run_err = Some(format!("Request error: {e}"));
+            }
+        }
+
+        let total_ms = req_start.elapsed().as_secs_f64() * 1000.0;
+        let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+
+        let res = if let Some(err) = run_err {
+            BenchmarkRunResult {
+                label,
+                params,
+                status: BenchmarkRunStatus::Failed(err),
+                metrics: None,
+                score: 0.0,
+                stderr_tail: None,
+            }
+        } else {
+            let first_ms = ttft_ms.unwrap_or(total_ms);
+            let (ttft_final, pp_tps, tg_tps) =
+                compute_streaming_metrics(first_ms, total_ms, prompt_n, predicted_n);
+            BenchmarkRunResult {
+                label,
+                params,
+                status: BenchmarkRunStatus::Ok,
+                metrics: Some(BenchmarkMetrics {
+                    pp_tps,
+                    tg_tps,
+                    ttft_ms: ttft_final,
+                    vram_used_mib: 0,
+                    vram_free_mib: MIN_SAFE_FREE_VRAM_MIB + 512,
+                    draft_acc_pct: 0.0,
+                    wall_s: total_ms / 1000.0,
+                    timestamp: Utc::now().format("%Y-%m-%d %H:%M").to_string(),
+                    prompt_n: prompt_n as u32,
+                    predicted_n: predicted_n as u32,
+                    vram_spill_suspected: false,
+                }),
+                score: 0.0,
+                stderr_tail: None,
+            }
+        };
+
+        emit(BenchEvent::RowFinished(res));
+    }
+
+    emit(BenchEvent::Finished { cancelled: false });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,11 +1432,38 @@ mod tests {
 
     #[test]
     fn quick_grid_includes_nomtp_and_asymmetric_kv() {
-        let grid = BenchmarkGrid::quick_preset();
+        let mut grid = BenchmarkGrid::quick_preset();
+        grid.use_llama_bench = false;
         let list = grid.expand(&ServerParams::default());
         assert_eq!(list.len(), 2 * 2 * 2 * 1); // 2 ctx * 2 kv (Q8, Q8K4V) * 2 spec (NoMTP, MTP5) * 1 ub
         assert!(list.iter().any(|(lbl, _)| lbl.contains("NoMTP")));
         assert!(list.iter().any(|(lbl, _)| lbl.contains("Q8K4V")));
+
+        grid.spec_ngram_cache = true;
+        let list_ng = grid.expand(&ServerParams::default());
+        assert!(list_ng.iter().any(|(lbl, _)| lbl.contains("Ngram")));
+    }
+
+    #[test]
+    fn llama_bench_grid_scopes_out_speculative_flags() {
+        let mut grid = BenchmarkGrid::quick_preset();
+        grid.use_llama_bench = true;
+        grid.spec_ngram_cache = true;
+        let list = grid.expand(&ServerParams::default());
+        assert_eq!(list.len(), 1 * 2 * 1 * 1); // 1 ctx * 2 kv * 1 Kernel * 1 ub
+        assert!(list.iter().all(|(lbl, _)| lbl.contains("Kernel")));
+        assert!(!list.iter().any(|(lbl, _)| lbl.contains("MTP") || lbl.contains("Ngram")));
+    }
+
+    #[test]
+    fn parses_llama_bench_json_output() {
+        let sample = r#"[
+            {"n_prompt": 512, "n_gen": 0, "avg_ts": 1420.5},
+            {"n_prompt": 0, "n_gen": 128, "avg_ts": 64.25}
+        ]"#;
+        let (pp, tg) = parse_llama_bench_json(sample).expect("should parse");
+        assert!((pp - 1420.5).abs() < 1e-3);
+        assert!((tg - 64.25).abs() < 1e-3);
     }
 
     #[test]
@@ -797,5 +1473,26 @@ mod tests {
         let p16 = build_coding_prompt(16);
         assert!(p8.len() > p2.len());
         assert!(p16.len() > p8.len());
+    }
+
+    #[test]
+    fn magnitude_grid_expands_and_nonce_is_unique() {
+        let grid = MagnitudeBenchmarkGrid::default();
+        assert!(!grid.compare_llama_baseline);
+        let expanded = grid.expand(&ServerParams::default());
+        assert_eq!(expanded.len(), 4); // 2 ctx * 2 drafter
+        assert!(expanded.iter().any(|(l, _)| l.contains("32K")));
+        assert!(expanded.iter().any(|(l, _)| l.contains("NoDraft")));
+
+        let p1 = build_coding_prompt_with_nonce(2, 1);
+        let p2 = build_coding_prompt_with_nonce(2, 2);
+        assert_ne!(p1, p2);
+        assert!(p1.starts_with("# bench_run_id: 1\n"));
+        assert!(p2.starts_with("# bench_run_id: 2\n"));
+
+        let (ttft, pp, tg) = compute_streaming_metrics(500.0, 2500.0, 1000, 100);
+        assert!((ttft - 500.0).abs() < 1e-3);
+        assert!((pp - 2000.0).abs() < 1e-3);
+        assert!((tg - 50.0).abs() < 1e-3);
     }
 }

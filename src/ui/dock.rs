@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub enum ToolWindowId {
     ModelsExplorer,
     OutputConsole,
+    ResourceMonitor,
 }
 
 impl ToolWindowId {
@@ -16,6 +17,7 @@ impl ToolWindowId {
         match self {
             ToolWindowId::ModelsExplorer => "Models Explorer",
             ToolWindowId::OutputConsole => "Output",
+            ToolWindowId::ResourceMonitor => "Hybrid Offload Monitor",
         }
     }
 
@@ -23,12 +25,14 @@ impl ToolWindowId {
         match self {
             ToolWindowId::ModelsExplorer => "Models",
             ToolWindowId::OutputConsole => "Output",
+            ToolWindowId::ResourceMonitor => "Monitor",
         }
     }
 
-    pub const ALL: [ToolWindowId; 2] = [
+    pub const ALL: [ToolWindowId; 3] = [
         ToolWindowId::ModelsExplorer,
         ToolWindowId::OutputConsole,
+        ToolWindowId::ResourceMonitor,
     ];
 }
 
@@ -85,6 +89,12 @@ impl Default for DockLayout {
                     side: DockSide::Bottom,
                     mode: PanelMode::Pinned,
                     size: 195.0,
+                },
+                ToolWindowState {
+                    id: ToolWindowId::ResourceMonitor,
+                    side: DockSide::Right,
+                    mode: PanelMode::Closed,
+                    size: 320.0,
                 },
             ],
             active_left: None,
@@ -827,6 +837,20 @@ pub fn draw_rail_icon_button(
             p.line_segment([c + egui::vec2(-2.0, 0.0), c + egui::vec2(-5.0, 2.5)], st);
             // `_`
             p.line_segment([c + egui::vec2(0.0, 2.5), c + egui::vec2(4.5, 2.5)], st);
+        }
+        ToolWindowId::ResourceMonitor => {
+            // Activity / pulse waveform inside monitor frame
+            let box_rect = egui::Rect::from_center_size(c, egui::vec2(16.0, 13.0));
+            p.rect_stroke(box_rect, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            let pts = vec![
+                c + egui::vec2(-6.5, 1.0),
+                c + egui::vec2(-3.0, 1.0),
+                c + egui::vec2(-1.2, -4.0),
+                c + egui::vec2(1.2, 4.0),
+                c + egui::vec2(3.0, 1.0),
+                c + egui::vec2(6.5, 1.0),
+            ];
+            p.add(egui::Shape::line(pts, st));
         }
     }
 

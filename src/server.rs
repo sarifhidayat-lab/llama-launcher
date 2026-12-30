@@ -1,4 +1,4 @@
-use crate::model::{LaunchMode, LaunchProfile, ModelEntry, RunningRecord};
+use crate::model::{LaunchMode, LaunchProfile, ModelEntry, RunningRecord, RuntimeBackend};
 use crate::store;
 use chrono::Utc;
 use std::collections::{BTreeMap, VecDeque};
@@ -174,6 +174,7 @@ impl InstanceManager {
         mode: LaunchMode,
         webui_config_path: Option<&Path>,
         mcp_config_path: Option<&Path>,
+        caps: Option<&crate::hardware::LlamaCapabilities>,
     ) -> Result<(), String> {
         let port = profile.params.port;
         // Double-check if an existing tracked instance already died before rejecting the port
@@ -185,12 +186,13 @@ impl InstanceManager {
             }
             self.handle_process_exit(port, "Previous process exited".to_string());
         }
-        if !llama_exe.exists() {
+        let Some(resolved_exe) = crate::hardware::resolve_executable(llama_exe) else {
             return Err(format!(
-                "llama-server.exe not found at {}",
+                "{} not found at {} (nor on PATH)",
+                crate::updater::llama_binary_name(),
                 llama_exe.display()
             ));
-        }
+        };
         if !model.gguf_path.exists() {
             return Err(format!(
                 "GGUF model not found at {}",
@@ -210,34 +212,90 @@ impl InstanceManager {
             .map_err(|e| format!("Failed to clone log file handle: {e}"))?;
 
         let mut args = profile.params.to_cli_args(&model.gguf_path);
-        if let Some(wcfg) = webui_config_path {
-            let already_set = args.iter().any(|a| {
-                a == "--webui-config"
-                    || a == "--ui-config"
-                    || a == "--webui-config-file"
-                    || a == "--ui-config-file"
-            });
-            if !already_set {
-                args.push("--webui-config-file".to_string());
-                args.push(wcfg.to_string_lossy().to_string());
+        // Strip unsupported optional flags when capabilities were probed
+        if let Some(c) = caps {
+            if c.probed {
+                if !c.supports_no_jinja {
+                    args.retain(|a| a != "--no-jinja");
+                }
+                if !c.supports_kv_unified {
+                    args.retain(|a| a != "--kv-unified");
+                }
+                if !c.supports_no_kv_offload {
+                    args.retain(|a| a != "--no-kv-offload");
+                }
+                let drop_pair = |list: &mut Vec<String>, flag: &str| {
+                    let mut i = 0;
+                    while i < list.len() {
+                        if list[i] == flag {
+                            list.remove(i);
+                            if i < list.len() {
+                                list.remove(i);
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                };
+                if !c.supports_prio {
+                    drop_pair(&mut args, "--prio");
+                }
+                if !c.supports_cpu_mask {
+                    drop_pair(&mut args, "--cpu-mask");
+                }
+                if !c.supports_numa {
+                    drop_pair(&mut args, "--numa");
+                }
             }
         }
-        if let Some(mcfg) = mcp_config_path {
-            let already_mcp = args
-                .iter()
-                .any(|a| a == "--mcp-servers-config" || a == "--mcp-servers-json");
-            if !already_mcp {
-                args.push("--mcp-servers-config".to_string());
-                args.push(mcfg.to_string_lossy().to_string());
+        // Enable --slot-save-path for per-profile KV slot save/restore when enabled and supported
+        let allow_slot_save = caps.map_or(true, |c| !c.probed || c.supports_slot_save_path);
+        if profile.params.slot_save_enabled && allow_slot_save {
+            if !args.iter().any(|a| a == "--slot-save-path") {
+                let cache_dir = store::kv_cache_dir(&profile.id);
+                args.push("--slot-save-path".to_string());
+                args.push(cache_dir.to_string_lossy().to_string());
             }
         }
-        let mut cmd = std::process::Command::new(llama_exe);
+        let allow_webui = caps.map_or(true, |c| !c.probed || c.supports_webui_config_file);
+        if allow_webui {
+            if let Some(wcfg) = webui_config_path {
+                let already_set = args.iter().any(|a| {
+                    a == "--webui-config"
+                        || a == "--ui-config"
+                        || a == "--webui-config-file"
+                        || a == "--ui-config-file"
+                });
+                if !already_set {
+                    args.push("--webui-config-file".to_string());
+                    args.push(wcfg.to_string_lossy().to_string());
+                }
+            }
+        }
+        // Only pass --mcp-servers-config when the binary explicitly advertises support
+        let allow_mcp = caps.is_some_and(|c| c.probed && c.supports_mcp_config);
+        if allow_mcp {
+            if let Some(mcfg) = mcp_config_path {
+                let already_mcp = args
+                    .iter()
+                    .any(|a| a == "--mcp-servers-config" || a == "--mcp-servers-json");
+                if !already_mcp {
+                    args.push("--mcp-servers-config".to_string());
+                    args.push(mcfg.to_string_lossy().to_string());
+                }
+            }
+        }
+        let mut cmd = std::process::Command::new(&resolved_exe);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
 
-        if let Some(dir) = llama_exe.parent() {
+        if profile.params.strict_vram {
+            cmd.env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
+        }
+
+        if let Some(dir) = crate::hardware::executable_dir(&resolved_exe) {
             cmd.current_dir(dir);
             apply_shared_lib_env_std(&mut cmd, dir);
         }
@@ -277,6 +335,8 @@ impl InstanceManager {
             pid,
             port,
             host: profile.params.host.clone(),
+            backend: RuntimeBackend::LlamaServer,
+            magnitude_model_id: None,
             model_id: model.id.clone(),
             model_name: model.name.clone(),
             profile_id: profile.id.clone(),
@@ -313,14 +373,251 @@ impl InstanceManager {
         Ok(())
     }
 
+    /// Launch a Magnitude CLI profile under `llama-launcher` ownership on port `10100`.
+    /// Refuses to launch if an external Magnitude app/daemon is already listening on `:10100`.
+    pub async fn launch_magnitude(
+        &mut self,
+        mag_exe: &Path,
+        model: &ModelEntry,
+        profile: &LaunchProfile,
+        mode: LaunchMode,
+    ) -> Result<String, String> {
+        let port = crate::magnitude::MAGNITUDE_PORT;
+
+        if let Some(existing) = self.instances.get(&port) {
+            if existing.record.backend == RuntimeBackend::Magnitude {
+                return Err(format!(
+                    "Magnitude is already running on port {port} ({}). Stop it first.",
+                    existing.record.model_name
+                ));
+            }
+            return Err(format!("Port {port} is already in use by another instance."));
+        }
+
+        // Refuse external Magnitude app/daemon conflict so launcher owns stdout/stderr & PID cleanly
+        if crate::magnitude::probe_magnitude_http(&self.http).await {
+            return Err(
+                "An external Magnitude app/daemon is already running on port 10100. Quit Magnitude Desktop or stop the external `magnitude serve` process first."
+                    .to_string(),
+            );
+        }
+
+        let Some(resolved_exe) = crate::hardware::resolve_executable(mag_exe) else {
+            return Err(format!(
+                "{} not found at {} (nor on PATH)",
+                crate::magnitude::magnitude_binary_name(),
+                mag_exe.display()
+            ));
+        };
+        if !model.gguf_path.exists() {
+            return Err(format!(
+                "GGUF model not found at {}",
+                model.gguf_path.display()
+            ));
+        }
+
+        let _ = crate::magnitude::ensure_auto_update_disabled();
+
+        let log_path = store::logs_dir().join(format!("port-{port}.log"));
+        let log_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .map_err(|e| format!("Failed to create log file {}: {e}", log_path.display()))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|e| format!("Failed to clone log file handle: {e}"))?;
+
+        let mut cmd = std::process::Command::new(&resolved_exe);
+        cmd.arg("serve")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        if let Some(dir) = crate::hardware::executable_dir(&resolved_exe) {
+            cmd.current_dir(dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let flags = match mode {
+                LaunchMode::Detached => CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                LaunchMode::Managed => CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            };
+            cmd.creation_flags(flags);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn magnitude serve: {e}"))?;
+        let pid = child.id();
+
+        let alias = if profile.params.alias.trim().is_empty() {
+            model.name.clone()
+        } else {
+            profile.params.alias.clone()
+        };
+
+        let mut record = RunningRecord {
+            pid,
+            port,
+            host: "127.0.0.1".to_string(),
+            backend: RuntimeBackend::Magnitude,
+            magnitude_model_id: None,
+            model_id: model.id.clone(),
+            model_name: model.name.clone(),
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            alias,
+            mode,
+            log_path,
+            started_at: Utc::now().format("%H:%M:%S").to_string(),
+        };
+
+        let cancel = CancellationToken::new();
+        self.spawn_monitors(&record, cancel.clone(), false);
+        self.emit(ServerEvent::Snapshot(InstanceSnapshot {
+            record: record.clone(),
+            status: InstanceStatus::Starting,
+            reattached: false,
+        }));
+        self.emit(ServerEvent::LogLines {
+            port,
+            lines: vec!["[Magnitude] Starting magnitude serve on :10100...".to_string()],
+        });
+
+        // Wait for :10100 HTTP daemon to become ready
+        let daemon_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut daemon_ready = false;
+        while std::time::Instant::now() < daemon_deadline {
+            if let Ok(Some(st)) = child.try_wait() {
+                cancel.cancel();
+                return Err(format!("magnitude serve exited early ({st})"));
+            }
+            if crate::magnitude::probe_magnitude_http(&self.http).await {
+                daemon_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        if !daemon_ready {
+            cancel.cancel();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Timed out waiting for magnitude serve on :10100".to_string());
+        }
+
+        if let Some(parent) = model.gguf_path.parent() {
+            let _ = crate::magnitude::ensure_folder_registered(&resolved_exe, parent).await;
+        }
+        let mag_id = match crate::magnitude::resolve_magnitude_model_id(
+            &resolved_exe,
+            &model.gguf_path,
+            &profile.params.magnitude.model_id_override,
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                cancel.cancel();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+
+        let _ = crate::magnitude::apply_memory_and_model_settings(
+            &resolved_exe,
+            &mag_id,
+            &profile.params.magnitude,
+        )
+        .await;
+
+        self.emit(ServerEvent::LogLines {
+            port,
+            lines: vec![format!(
+                "[Magnitude] Preparing / compiling kernels & loading '{mag_id}' (first run may take 2–5 min)..."
+            )],
+        });
+        (self.repaint)();
+
+        if let Err(e) = crate::magnitude::load_model(&resolved_exe, &mag_id).await {
+            cancel.cancel();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+
+        record.magnitude_model_id = Some(mag_id.clone());
+        let owned_child = match mode {
+            LaunchMode::Detached => None,
+            LaunchMode::Managed => Some(child),
+        };
+        self.instances.insert(
+            port,
+            ManagedHandle {
+                record: record.clone(),
+                cancel,
+                child: owned_child,
+            },
+        );
+        self.persist_registry();
+        self.emit(ServerEvent::Snapshot(InstanceSnapshot {
+            record,
+            status: InstanceStatus::Running,
+            reattached: false,
+        }));
+        self.emit(ServerEvent::LogLines {
+            port,
+            lines: vec![format!("[Magnitude] Ready: '{mag_id}' serving on :10100/inference/v1")],
+        });
+        Ok(mag_id)
+    }
+
     pub fn stop(&mut self, port: u16) -> Result<(), String> {
         let Some(mut handle) = self.instances.remove(&port) else {
             return Ok(());
         };
         handle.cancel.cancel();
-        if let Some(ref mut child) = handle.child {
-            let _ = child.kill();
-            let _ = child.wait();
+        // Always unload model & stop launcher-owned magnitude serve to reclaim 100% of VRAM
+        if handle.record.backend == RuntimeBackend::Magnitude {
+            if let Some(exe) = crate::magnitude::detect_magnitude_binary(None) {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.args(["models", "stop"]);
+                if let Some(ref id) = handle.record.magnitude_model_id {
+                    cmd.arg(id);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = cmd.status();
+            }
+        }
+        if let Some(mut child) = handle.child.take() {
+            let pid = child.id();
+            #[cfg(unix)]
+            {
+                terminate_pid(pid);
+                let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pid;
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        } else if handle.record.backend == RuntimeBackend::Magnitude {
+            terminate_pid(handle.record.pid);
         } else if is_llama_server_pid(handle.record.pid) {
             terminate_pid(handle.record.pid);
         }
@@ -368,7 +665,7 @@ impl InstanceManager {
             tail_log_file(log_path, port, reattached, tx_log, cancel_log, rep_log).await;
         });
 
-        // 2. Health, liveness, and /slots telemetry poller
+        // 2. Health, liveness, and /slots telemetry poller (skips /slots on Magnitude)
         let rec_clone = record.clone();
         let http = self.http.clone();
         let tx_health = self.evt_tx.clone();
@@ -385,11 +682,26 @@ impl InstanceManager {
                     _ = cancel_health.cancelled() => break,
                     _ = interval.tick() => {
                         tick_count += 1;
-                        if !is_llama_server_pid(rec_clone.pid) {
+                        let pid = rec_clone.pid;
+                        let is_mag = rec_clone.backend == RuntimeBackend::Magnitude;
+                        let alive = tokio::task::spawn_blocking(move || {
+                            if is_mag {
+                                true
+                            } else {
+                                is_llama_server_pid(pid)
+                            }
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !alive {
                             let _ = exit_tx.send((rec_clone.port, "Process exited".to_string()));
                             break;
                         }
-                        let healthy = probe_health(&http, &rec_clone.host, rec_clone.port).await;
+                        let healthy = if is_mag {
+                            crate::magnitude::probe_magnitude_http(&http).await
+                        } else {
+                            probe_health(&http, &rec_clone.host, rec_clone.port).await
+                        };
                         let next = if healthy {
                             InstanceStatus::Running
                         } else {
@@ -404,8 +716,8 @@ impl InstanceManager {
                             }));
                             rep_health();
                         }
-                        // Poll /slots every ~2.4s while running
-                        if healthy && tick_count % 2 == 0 {
+                        // Poll /slots every ~2.4s while running (llama-server only)
+                        if !is_mag && healthy && tick_count % 2 == 0 {
                             if let Some(tel) = probe_slots(&http, &rec_clone.host, rec_clone.port).await {
                                 if last_slots.as_ref() != Some(&tel) {
                                     last_slots = Some(tel.clone());

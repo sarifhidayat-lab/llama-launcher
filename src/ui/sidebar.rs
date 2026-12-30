@@ -47,7 +47,7 @@ pub fn draw_sidebar(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
     let mut new_profile_for: Option<String> = None;
     let mut dup_profile: Option<(String, String)> = None;
     let mut del_profile: Option<(String, String)> = None;
-    let mut del_model: Option<String> = None;
+    let mut del_model: Option<(String, bool)> = None;
 
     egui::ScrollArea::vertical().id_salt("sidebar_scroll").show(ui, |ui| {
         if app.config.models.is_empty() {
@@ -86,17 +86,29 @@ pub fn draw_sidebar(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                             if confirming {
                                 if ui
                                     .small_button(
-                                        egui::RichText::new("Confirm?")
+                                        egui::RichText::new("Disk")
                                             .color(theme::ACCENT_RED)
                                             .strong(),
                                     )
+                                    .on_hover_text("Delete GGUF file(s) permanently from disk AND remove from list")
                                     .clicked()
                                 {
-                                    del_model = Some(model.id.clone());
+                                    del_model = Some((model.id.clone(), true));
+                                }
+                                if ui
+                                    .small_button(
+                                        egui::RichText::new("List")
+                                            .color(theme::ACCENT_AMBER)
+                                            .strong(),
+                                    )
+                                    .on_hover_text("Remove from launcher list only (keep files on disk)")
+                                    .clicked()
+                                {
+                                    del_model = Some((model.id.clone(), false));
                                 }
                             } else if ui
                                 .small_button("x")
-                                .on_hover_text("Remove model from list")
+                                .on_hover_text("Remove model from list or delete from disk")
                                 .clicked()
                             {
                                 app.confirm_delete_model = Some(model.id.clone());
@@ -230,15 +242,45 @@ pub fn draw_sidebar(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         }
         app.save_config_quiet();
     }
-    if let Some(mid) = del_model {
+    if let Some((mid, delete_disk)) = del_model {
         app.confirm_delete_model = None;
-        if let Some(removed) = app.config.models.iter().find(|m| m.id == mid) {
-            app.gguf_cache.remove(&removed.gguf_path);
+        let removed_path = app
+            .config
+            .models
+            .iter()
+            .find(|m| m.id == mid)
+            .map(|m| m.gguf_path.clone());
+        let is_running = app
+            .instances
+            .values()
+            .any(|inst| inst.snapshot.record.model_id == mid);
+
+        if delete_disk && is_running {
+            app.set_toast("Cannot delete from disk while this model is running — stop it first");
+        } else {
+            let mut disk_ok = true;
+            if delete_disk {
+                if let Some(ref path) = removed_path {
+                    match store::delete_model_files_from_disk(path) {
+                        Ok(n) => app.set_toast(format!("Deleted {n} GGUF file(s) from disk")),
+                        Err(e) => {
+                            app.set_toast(format!("Disk delete failed: {e}"));
+                            disk_ok = false;
+                        }
+                    }
+                }
+            }
+            if disk_ok {
+                if let Some(ref path) = removed_path {
+                    app.gguf_cache.remove(path);
+                }
+                app.config.models.retain(|m| m.id != mid);
+                if app.config.selected_model_id.as_deref() == Some(mid.as_str()) {
+                    app.config.selected_model_id =
+                        app.config.models.first().map(|m| m.id.clone());
+                }
+                app.save_config_quiet();
+            }
         }
-        app.config.models.retain(|m| m.id != mid);
-        if app.config.selected_model_id.as_deref() == Some(mid.as_str()) {
-            app.config.selected_model_id = app.config.models.first().map(|m| m.id.clone());
-        }
-        app.save_config_quiet();
     }
 }

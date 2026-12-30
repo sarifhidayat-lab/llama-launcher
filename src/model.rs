@@ -131,6 +131,29 @@ impl ReasoningFormat {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ServerMode {
+    #[default]
+    Chat,
+    Embedding,
+    Reranking,
+}
+
+impl ServerMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ServerMode::Chat => "Chat / Instruct",
+            ServerMode::Embedding => "Embedding",
+            ServerMode::Reranking => "Reranking",
+        }
+    }
+    pub const ALL: [ServerMode; 3] = [
+        ServerMode::Chat,
+        ServerMode::Embedding,
+        ServerMode::Reranking,
+    ];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaunchMode {
     Detached,
@@ -143,6 +166,55 @@ impl Default for LaunchMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RuntimeBackend {
+    #[default]
+    Auto,
+    LlamaServer,
+    Magnitude,
+}
+
+impl RuntimeBackend {
+    pub fn label(&self) -> &'static str {
+        match self {
+            RuntimeBackend::Auto => "Auto",
+            RuntimeBackend::LlamaServer => "llama-server",
+            RuntimeBackend::Magnitude => "Magnitude",
+        }
+    }
+
+    pub const ALL: [RuntimeBackend; 3] = [
+        RuntimeBackend::Auto,
+        RuntimeBackend::LlamaServer,
+        RuntimeBackend::Magnitude,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MagnitudeParams {
+    /// Optional VRAM cap (e.g. "8G", empty = auto)
+    #[serde(default)]
+    pub vram_max: String,
+    /// Optional VRAM reserve for desktop/OS (e.g. "2G", empty = auto)
+    #[serde(default)]
+    pub vram_reserve: String,
+    /// Optional RAM cap (e.g. "24G", empty = auto)
+    #[serde(default)]
+    pub ram_max: String,
+    /// Optional RAM reserve (e.g. "4G", empty = auto)
+    #[serde(default)]
+    pub ram_reserve: String,
+    /// Context override: "auto" or size like "32k", "64k", "128k" (min 32k)
+    #[serde(default)]
+    pub context: String,
+    /// Drafter mode: "auto", "none", or explicit drafter ID
+    #[serde(default)]
+    pub drafter: String,
+    /// Explicit Magnitude model ID override (empty = auto-discover via `magnitude models list --json`)
+    #[serde(default)]
+    pub model_id_override: String,
+}
+
 fn default_opencode_output_limit() -> u32 {
     16384
 }
@@ -152,6 +224,16 @@ pub struct ServerParams {
     pub alias: String,
     pub host: String,
     pub port: u16,
+    #[serde(default)]
+    pub runtime: RuntimeBackend,
+    #[serde(default)]
+    pub magnitude: MagnitudeParams,
+    #[serde(default)]
+    pub server_mode: ServerMode,
+    #[serde(default)]
+    pub pooling: String,
+    #[serde(default)]
+    pub api_key: String,
     pub parallel_slots: u32,
     pub jinja: bool,
     pub reasoning_format: ReasoningFormat,
@@ -173,6 +255,14 @@ pub struct ServerParams {
     #[serde(default)]
     pub fit_mode: bool,
     #[serde(default)]
+    pub kv_unified: bool,
+    #[serde(default)]
+    pub slot_save_enabled: bool,
+    #[serde(default)]
+    pub no_kv_offload: bool,
+    #[serde(default)]
+    pub strict_vram: bool,
+    #[serde(default)]
     pub no_mmap: bool,
     #[serde(default)]
     pub mlock: bool,
@@ -186,6 +276,12 @@ pub struct ServerParams {
     pub threads: Option<i32>,
     #[serde(default)]
     pub threads_batch: Option<i32>,
+    #[serde(default)]
+    pub process_priority: i32,
+    #[serde(default)]
+    pub cpu_mask: String,
+    #[serde(default)]
+    pub numa_mode: String,
 
     // Multi-GPU
     #[serde(default)]
@@ -224,9 +320,14 @@ impl Default for ServerParams {
             alias: String::new(),
             host: "127.0.0.1".to_string(),
             port: 8080,
+            runtime: RuntimeBackend::Auto,
+            magnitude: MagnitudeParams::default(),
+            server_mode: ServerMode::Chat,
+            pooling: String::new(),
+            api_key: String::new(),
             parallel_slots: 1,
             jinja: true,
-            reasoning_format: ReasoningFormat::Deepseek,
+            reasoning_format: ReasoningFormat::Auto,
             reasoning_budget: None,
             opencode_output_limit: default_opencode_output_limit(),
             gpu_layers: 99,
@@ -238,12 +339,19 @@ impl Default for ServerParams {
             ubatch_size: 512,
             cache_reuse: 0,
             fit_mode: false,
+            kv_unified: false,
+            slot_save_enabled: false,
+            no_kv_offload: false,
+            strict_vram: false,
             no_mmap: false,
             mlock: false,
             n_cpu_moe: None,
             override_tensor: String::new(),
             threads: None,
             threads_batch: None,
+            process_priority: 0,
+            cpu_mask: String::new(),
+            numa_mode: String::new(),
             devices: String::new(),
             split_mode: None,
             tensor_split: String::new(),
@@ -252,7 +360,7 @@ impl Default for ServerParams {
             spec_draft_n_max: 5,
             draft_model_path: None,
             draft_gpu_layers: None,
-            temp: 0.4,
+            temp: 0.6,
             top_p: 0.9,
             top_k: 40,
             min_p: 0.05,
@@ -265,7 +373,12 @@ impl Default for ServerParams {
 
 impl ServerParams {
     /// Inline configuration warnings shown in the Profile Editor.
-    pub fn validation_warnings(&self) -> Vec<String> {
+    /// Uses caller-provided path existence flags when available to avoid per-frame `stat()` calls.
+    pub fn validation_warnings_with_fs(
+        &self,
+        mmproj_exists: Option<bool>,
+        draft_exists: Option<bool>,
+    ) -> Vec<String> {
         let mut warnings = Vec::new();
         if self.flash_attn == FlashAttn::Off && self.cache_type_v != KvCacheType::F16 {
             warnings.push(
@@ -280,16 +393,22 @@ impl ServerParams {
             ));
         }
         if let Some(ref p) = self.mmproj_path {
-            if !p.exists() {
+            let ok = mmproj_exists.unwrap_or_else(|| p.exists());
+            if !ok {
                 warnings.push(format!("MMProj file not found: {}", p.display()));
             }
         }
         if let Some(ref p) = self.draft_model_path {
-            if !p.exists() {
+            let ok = draft_exists.unwrap_or_else(|| p.exists());
+            if !ok {
                 warnings.push(format!("Draft model file not found: {}", p.display()));
             }
         }
         warnings
+    }
+
+    pub fn validation_warnings(&self) -> Vec<String> {
+        self.validation_warnings_with_fs(None, None)
     }
 
     /// Build exact CLI argument list for `llama-server.exe`.
@@ -331,6 +450,12 @@ impl ServerParams {
             args.push("-fit".to_string());
             args.push("on".to_string());
         }
+        if self.kv_unified {
+            args.push("--kv-unified".to_string());
+        }
+        if self.no_kv_offload {
+            args.push("--no-kv-offload".to_string());
+        }
         if self.no_mmap {
             args.push("--no-mmap".to_string());
         }
@@ -359,6 +484,18 @@ impl ServerParams {
                 args.push("-tb".to_string());
                 args.push(tb.to_string());
             }
+        }
+        if self.process_priority > 0 {
+            args.push("--prio".to_string());
+            args.push(self.process_priority.clamp(0, 3).to_string());
+        }
+        if !self.cpu_mask.trim().is_empty() {
+            args.push("--cpu-mask".to_string());
+            args.push(self.cpu_mask.trim().to_string());
+        }
+        if !self.numa_mode.trim().is_empty() {
+            args.push("--numa".to_string());
+            args.push(self.numa_mode.trim().to_string());
         }
 
         if !self.devices.trim().is_empty() {
@@ -443,6 +580,32 @@ impl ServerParams {
             self.port.to_string(),
         ]);
 
+        match self.server_mode {
+            ServerMode::Chat => {}
+            ServerMode::Embedding => {
+                args.push("--embedding".to_string());
+                if !self.pooling.trim().is_empty() {
+                    args.push("--pooling".to_string());
+                    args.push(self.pooling.trim().to_string());
+                }
+            }
+            ServerMode::Reranking => {
+                args.push("--reranking".to_string());
+                let pool = if self.pooling.trim().is_empty() {
+                    "rank"
+                } else {
+                    self.pooling.trim()
+                };
+                args.push("--pooling".to_string());
+                args.push(pool.to_string());
+            }
+        }
+
+        if !self.api_key.trim().is_empty() {
+            args.push("--api-key".to_string());
+            args.push(self.api_key.trim().to_string());
+        }
+
         for token in split_extra_args(&self.extra_args) {
             args.push(token);
         }
@@ -463,9 +626,14 @@ impl ServerParams {
             .parent()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
+        let env_line = if self.strict_vram {
+            "set GGML_CUDA_ENABLE_UNIFIED_MEMORY=0\r\n"
+        } else {
+            ""
+        };
         let cmd = self.format_command_preview(llama_exe, model_path);
         format!(
-            "@echo off\r\ntitle {title}\r\ncd /d \"{exe_dir}\"\r\n\r\n{cmd}\r\n\r\necho.\r\necho llama-server exited with code %ERRORLEVEL%.\r\npause\r\n"
+            "@echo off\r\ntitle {title}\r\ncd /d \"{exe_dir}\"\r\n{env_line}\r\n{cmd}\r\n\r\necho.\r\necho llama-server exited with code %ERRORLEVEL%.\r\npause\r\n"
         )
     }
 
@@ -474,9 +642,14 @@ impl ServerParams {
             .parent()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
+        let env_line = if self.strict_vram {
+            "export GGML_CUDA_ENABLE_UNIFIED_MEMORY=0\n"
+        } else {
+            ""
+        };
         let cmd = self.format_command_preview(llama_exe, model_path);
         format!(
-            "#!/usr/bin/env bash\n# {title}\nset -euo pipefail\ncd \"{exe_dir}\"\nexport LD_LIBRARY_PATH=\"$PWD:${{LD_LIBRARY_PATH:-}}\"\nexport DYLD_LIBRARY_PATH=\"$PWD:${{DYLD_LIBRARY_PATH:-}}\"\nexec {cmd}\n"
+            "#!/usr/bin/env bash\n# {title}\nset -euo pipefail\ncd \"{exe_dir}\"\nexport LD_LIBRARY_PATH=\"$PWD:${{LD_LIBRARY_PATH:-}}\"\nexport DYLD_LIBRARY_PATH=\"$PWD:${{DYLD_LIBRARY_PATH:-}}\"\n{env_line}exec {cmd}\n"
         )
     }
 }
@@ -644,9 +817,66 @@ fn default_hf_parallel_connections() -> u8 {
     4
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_router_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_router_port() -> u16 {
+    8000
+}
+
+fn default_router_idle_unload_secs() -> u64 {
+    600
+}
+
+fn default_router_max_loaded() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_router_host")]
+    pub host: String,
+    #[serde(default = "default_router_port")]
+    pub port: u16,
+    #[serde(default = "default_router_idle_unload_secs")]
+    pub idle_unload_secs: u64,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_router_max_loaded")]
+    pub max_loaded_models: usize,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: default_router_host(),
+            port: default_router_port(),
+            idle_unload_secs: default_router_idle_unload_secs(),
+            api_key: String::new(),
+            max_loaded_models: default_router_max_loaded(),
+        }
+    }
+}
+
+fn default_monitor_interval_ms() -> u64 {
+    2000
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub llama_server_path: PathBuf,
+    #[serde(default)]
+    pub llama_bench_path: Option<PathBuf>,
+    #[serde(default)]
+    pub magnitude_path: Option<PathBuf>,
     #[serde(default)]
     pub llama_installations: Vec<LlamaInstallation>,
     pub models_dir: PathBuf,
@@ -657,8 +887,20 @@ pub struct AppConfig {
     pub openwebui_api_key: String,
     #[serde(default)]
     pub hf_token: String,
+    #[serde(default)]
+    pub github_token: String,
     #[serde(default = "default_hf_parallel_connections")]
     pub hf_parallel_connections: u8,
+    #[serde(default = "default_true")]
+    pub enable_mcp_skills_injection: bool,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub skip_prerun_check_on_startup: bool,
+    #[serde(default = "default_monitor_interval_ms")]
+    pub monitor_interval_ms: u64,
+    #[serde(default)]
+    pub router: RouterConfig,
     #[serde(default)]
     pub active_skills: Vec<String>,
     #[serde(default)]
@@ -667,11 +909,19 @@ pub struct AppConfig {
     pub selected_model_id: Option<String>,
 }
 
+fn default_running_backend() -> RuntimeBackend {
+    RuntimeBackend::LlamaServer
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunningRecord {
     pub pid: u32,
     pub port: u16,
     pub host: String,
+    #[serde(default = "default_running_backend")]
+    pub backend: RuntimeBackend,
+    #[serde(default)]
+    pub magnitude_model_id: Option<String>,
     pub model_id: String,
     pub model_name: String,
     pub profile_id: String,
@@ -795,5 +1045,27 @@ mod tests {
         p.draft_model_path = None;
         let w = p.validation_warnings();
         assert_eq!(w.len(), 2);
+    }
+
+    #[test]
+    fn tuning_flags_and_strict_vram_exports() {
+        let mut p = ServerParams::default();
+        p.kv_unified = true;
+        p.no_kv_offload = true;
+        p.strict_vram = true;
+        p.process_priority = 2;
+        p.cpu_mask = "0xff".to_string();
+        p.numa_mode = "distribute".to_string();
+        let args = p.to_cli_args(Path::new("m.gguf"));
+        assert!(args.contains(&"--kv-unified".to_string()));
+        assert!(args.contains(&"--no-kv-offload".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--prio", "2"]));
+        assert!(args.windows(2).any(|w| w == ["--cpu-mask", "0xff"]));
+        assert!(args.windows(2).any(|w| w == ["--numa", "distribute"]));
+
+        let bat = p.to_bat_script(Path::new("llama-server.exe"), Path::new("m.gguf"), "T");
+        let sh = p.to_shell_script(Path::new("llama-server"), Path::new("m.gguf"), "T");
+        assert!(bat.contains("set GGML_CUDA_ENABLE_UNIFIED_MEMORY=0"));
+        assert!(sh.contains("export GGML_CUDA_ENABLE_UNIFIED_MEMORY=0"));
     }
 }

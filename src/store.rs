@@ -59,10 +59,26 @@ fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("data.json");
+    let tmp = path.with_file_name(format!(
+        "{stem}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let data = serde_json::to_string_pretty(value).map_err(|e| format!("serialize failed: {e}"))?;
     fs::write(&tmp, data).map_err(|e| format!("write tmp failed: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename failed: {e}"))?;
+    #[cfg(unix)]
+    if path.file_name().and_then(|s| s.to_str()) == Some("store.json") {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename failed: {e}")
+    })?;
     Ok(())
 }
 
@@ -172,26 +188,41 @@ fn default_opencode_config_path() -> PathBuf {
     }
 }
 
+pub fn kv_cache_dir(profile_id: &str) -> PathBuf {
+    let dir = app_data_dir().join("kv_cache").join(profile_id);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn seed_default_config() -> AppConfig {
-    #[cfg(windows)]
-    let (llama_server_path, models_dir) = (
-        PathBuf::from(r"D:\app\llama-b13171-bin-win-cuda-13.5-x64\llama-server.exe"),
-        PathBuf::from(r"D:\llm\llm_model"),
-    );
-    #[cfg(not(windows))]
-    let (llama_server_path, models_dir) = {
-        let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
-        (PathBuf::from("llama-server"), home.join("models"))
-    };
+    let default_bin_name = crate::updater::llama_binary_name();
+    let llama_server_path = crate::hardware::resolve_executable(Path::new(default_bin_name))
+        .unwrap_or_else(|| PathBuf::from(default_bin_name));
+    let llama_bench_path = crate::hardware::find_sibling_llama_bench(&llama_server_path, None);
+    let magnitude_path = crate::magnitude::detect_magnitude_binary(None);
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let models_dir = home.join("models");
+
     let mut cfg = AppConfig {
         llama_server_path,
+        llama_bench_path,
+        magnitude_path,
         llama_installations: Vec::new(),
         models_dir: models_dir.clone(),
         opencode_config_path: default_opencode_config_path(),
         openwebui_url: "http://127.0.0.1:3000".to_string(),
         openwebui_api_key: String::new(),
         hf_token: String::new(),
+        github_token: String::new(),
         hf_parallel_connections: 4,
+        enable_mcp_skills_injection: true,
+        minimize_to_tray: false,
+        skip_prerun_check_on_startup: false,
+        monitor_interval_ms: 2000,
+        router: crate::model::RouterConfig::default(),
         active_skills: Vec::new(),
         default_launch_mode: LaunchMode::Detached,
         models: Vec::new(),
@@ -377,6 +408,105 @@ fn collect_gguf(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StorageStats {
+    pub gguf_count: usize,
+    pub gguf_bytes: u64,
+    pub partial_files: Vec<PathBuf>,
+    pub partial_bytes: u64,
+}
+
+fn collect_storage_recursive(dir: &Path, depth: usize, stats: &mut StorageStats) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_storage_recursive(&path, depth + 1, stats);
+        } else {
+            let name_low = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if name_low.ends_with(".gguf") {
+                stats.gguf_count += 1;
+                stats.gguf_bytes = stats.gguf_bytes.saturating_add(len);
+            } else if name_low.ends_with(".part") || name_low.ends_with(".dlstate.json") {
+                stats.partial_bytes = stats.partial_bytes.saturating_add(len);
+                stats.partial_files.push(path);
+            }
+        }
+    }
+}
+
+/// Scan `models_dir` for total GGUF disk usage and orphaned `.part`/`.dlstate.json` files.
+/// Call on a background thread (`spawn_blocking`), never on the UI thread.
+pub fn compute_storage_stats(models_dir: &Path) -> StorageStats {
+    let mut stats = StorageStats::default();
+    if models_dir.is_dir() {
+        collect_storage_recursive(models_dir, 0, &mut stats);
+    }
+    stats
+}
+
+/// Remove orphaned `.part` and `.dlstate.json` files that do not belong to any active/paused download job.
+pub fn clean_orphaned_partials(
+    models_dir: &Path,
+    keep_paths: &std::collections::HashSet<PathBuf>,
+) -> (usize, u64) {
+    let stats = compute_storage_stats(models_dir);
+    let mut removed_count = 0usize;
+    let mut freed_bytes = 0u64;
+    for p in stats.partial_files {
+        if keep_paths.contains(&p) {
+            continue;
+        }
+        let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(&p).is_ok() {
+            removed_count += 1;
+            freed_bytes = freed_bytes.saturating_add(len);
+        }
+    }
+    (removed_count, freed_bytes)
+}
+
+/// Delete a GGUF model file (and all sibling shards if it is a split `-NNNNN-of-MMMMM.gguf` model) from disk.
+pub fn delete_model_files_from_disk(gguf_path: &Path) -> Result<usize, String> {
+    let stem = gguf_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let mut targets = Vec::new();
+    if let (Some((base, _idx, total)), Some(dir)) = (parse_split_gguf_stem(stem), gguf_path.parent())
+    {
+        for i in 1..=total {
+            let shard = dir.join(format!("{base}-{i:05}-of-{total:05}.gguf"));
+            if shard.exists() {
+                targets.push(shard);
+            }
+        }
+    }
+    if targets.is_empty() && gguf_path.exists() {
+        targets.push(gguf_path.to_path_buf());
+    }
+    if targets.is_empty() {
+        return Err(format!("Model file not found on disk: {}", gguf_path.display()));
+    }
+    let mut deleted = 0usize;
+    for p in targets {
+        fs::remove_file(&p)
+            .map_err(|e| format!("Failed to delete {}: {e}", p.display()))?;
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,13 +527,21 @@ mod tests {
 
         let cfg = AppConfig {
             llama_server_path: PathBuf::from("llama-server.exe"),
+            llama_bench_path: None,
+            magnitude_path: None,
             llama_installations: Vec::new(),
             models_dir: PathBuf::from("models"),
             opencode_config_path: PathBuf::from("opencode.json"),
             openwebui_url: String::new(),
             openwebui_api_key: String::new(),
             hf_token: String::new(),
+            github_token: String::new(),
             hf_parallel_connections: 4,
+            enable_mcp_skills_injection: true,
+            minimize_to_tray: false,
+            skip_prerun_check_on_startup: false,
+            monitor_interval_ms: 2000,
+            router: crate::model::RouterConfig::default(),
             active_skills: Vec::new(),
             default_launch_mode: LaunchMode::Detached,
             selected_model_id: Some(model.id.clone()),
@@ -435,13 +573,21 @@ mod tests {
 
         let mut cfg = AppConfig {
             llama_server_path: PathBuf::from("llama-server.exe"),
+            llama_bench_path: None,
+            magnitude_path: None,
             llama_installations: Vec::new(),
             models_dir: tmp_dir.clone(),
             opencode_config_path: tmp_dir.join("opencode.json"),
             openwebui_url: String::new(),
             openwebui_api_key: String::new(),
             hf_token: String::new(),
+            github_token: String::new(),
             hf_parallel_connections: 4,
+            enable_mcp_skills_injection: true,
+            minimize_to_tray: false,
+            skip_prerun_check_on_startup: false,
+            monitor_interval_ms: 2000,
+            router: crate::model::RouterConfig::default(),
             active_skills: Vec::new(),
             default_launch_mode: LaunchMode::Detached,
             models: Vec::new(),
@@ -457,6 +603,43 @@ mod tests {
             cfg.models[0].active_profile().unwrap().params.mmproj_path,
             Some(mm)
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn storage_hygiene_and_sharded_delete_work() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("llama_hygiene_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let s1 = tmp_dir.join("big-00001-of-00002.gguf");
+        let s2 = tmp_dir.join("big-00002-of-00002.gguf");
+        let orphan = tmp_dir.join("stale.gguf.part");
+        let kept = tmp_dir.join("active.gguf.part");
+        fs::write(&s1, vec![0u8; 100]).unwrap();
+        fs::write(&s2, vec![0u8; 120]).unwrap();
+        fs::write(&orphan, vec![0u8; 80]).unwrap();
+        fs::write(&kept, vec![0u8; 40]).unwrap();
+
+        let stats = compute_storage_stats(&tmp_dir);
+        assert_eq!(stats.gguf_count, 2);
+        assert_eq!(stats.gguf_bytes, 220);
+        assert_eq!(stats.partial_files.len(), 2);
+        assert_eq!(stats.partial_bytes, 120);
+
+        let mut keep = std::collections::HashSet::new();
+        keep.insert(kept.clone());
+        let (removed, freed) = clean_orphaned_partials(&tmp_dir, &keep);
+        assert_eq!(removed, 1);
+        assert_eq!(freed, 80);
+        assert!(!orphan.exists());
+        assert!(kept.exists());
+
+        let del_count = delete_model_files_from_disk(&s1).expect("delete shards");
+        assert_eq!(del_count, 2);
+        assert!(!s1.exists());
+        assert!(!s2.exists());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
