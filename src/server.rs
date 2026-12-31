@@ -65,6 +65,7 @@ struct ManagedHandle {
     record: RunningRecord,
     cancel: CancellationToken,
     child: Option<std::process::Child>,
+    mag_exe: Option<PathBuf>,
 }
 
 /// Normalize wildcard bind addresses (`0.0.0.0`, `::`, empty) to `127.0.0.1` for local probes/URLs.
@@ -151,6 +152,7 @@ impl InstanceManager {
                     record: rec.clone(),
                     cancel,
                     child: None,
+                    mag_exe: None,
                 },
             );
             self.emit(ServerEvent::Snapshot(InstanceSnapshot {
@@ -362,6 +364,7 @@ impl InstanceManager {
                 record: record.clone(),
                 cancel,
                 child: owned_child,
+                mag_exe: None,
             },
         );
         self.persist_registry();
@@ -526,12 +529,33 @@ impl InstanceManager {
             }
         };
 
-        let _ = crate::magnitude::apply_memory_and_model_settings(
+        let gpus = crate::hardware::query_gpus().await;
+        let ram = crate::hardware::query_system_ram_async().await;
+        let host_spec = crate::hf::HostSpec {
+            vram_mib: crate::hardware::aggregate_gpu_vram(&gpus)
+                .map(|g| g.total_mib)
+                .unwrap_or(0),
+            ram_mib: ram.map(|r| r.total_mib).unwrap_or(0),
+        };
+        let _ = crate::magnitude::apply_memory_and_model_settings_with_host(
             &resolved_exe,
             &mag_id,
             &profile.params.magnitude,
+            host_spec,
         )
         .await;
+
+        let storage_kind = crate::hardware::detect_storage_kind(&model.gguf_path);
+        if storage_kind.is_slow() {
+            self.emit(ServerEvent::LogLines {
+                port,
+                lines: vec![format!(
+                    "[Magnitude] Warning: '{}' is on {} — SSD expert streaming will be severely bottlenecked.",
+                    model.gguf_path.display(),
+                    storage_kind.label()
+                )],
+            });
+        }
 
         self.emit(ServerEvent::LogLines {
             port,
@@ -559,6 +583,7 @@ impl InstanceManager {
                 record: record.clone(),
                 cancel,
                 child: owned_child,
+                mag_exe: Some(resolved_exe),
             },
         );
         self.persist_registry();
@@ -574,6 +599,64 @@ impl InstanceManager {
         Ok(mag_id)
     }
 
+    /// Non-blocking async stop for Tokio callers (Router swaps, UI actor).
+    /// Runs `magnitude models stop` with a 5s timeout and awaits exit with `tokio::time::sleep`.
+    pub async fn stop_async(&mut self, port: u16) -> Result<(), String> {
+        let Some(mut handle) = self.instances.remove(&port) else {
+            return Ok(());
+        };
+        handle.cancel.cancel();
+        if handle.record.backend == RuntimeBackend::Magnitude {
+            let exe_opt = handle
+                .mag_exe
+                .take()
+                .or_else(|| crate::magnitude::detect_magnitude_binary(None));
+            if let Some(exe) = exe_opt {
+                let mut cmd = tokio::process::Command::new(exe);
+                cmd.args(["models", "stop"]);
+                if let Some(ref id) = handle.record.magnitude_model_id {
+                    cmd.arg(id);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+            }
+        }
+        if let Some(mut child) = handle.child.take() {
+            let pid = child.id();
+            #[cfg(unix)]
+            {
+                terminate_pid(pid);
+                let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pid;
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        } else {
+            terminate_pid(handle.record.pid);
+        }
+        self.persist_registry();
+        self.emit(ServerEvent::Removed {
+            port,
+            reason: "Stopped by user".to_string(),
+        });
+        Ok(())
+    }
+
     pub fn stop(&mut self, port: u16) -> Result<(), String> {
         let Some(mut handle) = self.instances.remove(&port) else {
             return Ok(());
@@ -581,7 +664,11 @@ impl InstanceManager {
         handle.cancel.cancel();
         // Always unload model & stop launcher-owned magnitude serve to reclaim 100% of VRAM
         if handle.record.backend == RuntimeBackend::Magnitude {
-            if let Some(exe) = crate::magnitude::detect_magnitude_binary(None) {
+            let exe_opt = handle
+                .mag_exe
+                .take()
+                .or_else(|| crate::magnitude::detect_magnitude_binary(None));
+            if let Some(exe) = exe_opt {
                 let mut cmd = std::process::Command::new(exe);
                 cmd.args(["models", "stop"]);
                 if let Some(ref id) = handle.record.magnitude_model_id {
@@ -590,7 +677,17 @@ impl InstanceManager {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                let _ = cmd.status();
+                let _ = cmd.spawn().map(|mut c| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while std::time::Instant::now() < deadline {
+                        if matches!(c.try_wait(), Ok(Some(_))) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    let _ = c.kill();
+                    let _ = c.wait();
+                });
             }
         }
         if let Some(mut child) = handle.child.take() {

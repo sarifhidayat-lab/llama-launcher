@@ -145,22 +145,26 @@ impl RouterState {
         &self,
         requested_model: &str,
     ) -> Result<(String, u16, RuntimeBackend, Option<String>), (StatusCode, String)> {
-        // Fast path: already loaded and healthy
+        // Fast path: already loaded and healthy (drop lock before awaiting HTTP health probe)
         {
-            let mut map = self.backends.lock().await;
             let key = requested_model.trim().to_ascii_lowercase();
-            if let Some(b) = map.get_mut(&key) {
-                let port = b.port;
-                let alias = b.alias.clone();
-                let backend = b.backend;
-                let up_id = b.upstream_model_id.clone();
+            let candidate = self
+                .backends
+                .lock()
+                .await
+                .get(&key)
+                .map(|b| (b.port, b.alias.clone(), b.backend, b.upstream_model_id.clone()));
+            if let Some((port, alias, backend, up_id)) = candidate {
                 let healthy = if backend == RuntimeBackend::Magnitude {
                     crate::magnitude::probe_magnitude_http(&self.http).await
                 } else {
                     server::probe_health(&self.http, "127.0.0.1", port).await
                 };
+                let mut map = self.backends.lock().await;
                 if healthy {
-                    b.last_used = Instant::now();
+                    if let Some(b) = map.get_mut(&key) {
+                        b.last_used = Instant::now();
+                    }
                     return Ok((alias, port, backend, up_id));
                 }
                 map.remove(&key);
@@ -172,20 +176,24 @@ impl RouterState {
 
         // Re-check after acquiring lock in case another concurrent request just finished booting it
         {
-            let mut map = self.backends.lock().await;
             let key = requested_model.trim().to_ascii_lowercase();
-            if let Some(b) = map.get_mut(&key) {
-                let port = b.port;
-                let alias = b.alias.clone();
-                let backend = b.backend;
-                let up_id = b.upstream_model_id.clone();
+            let candidate = self
+                .backends
+                .lock()
+                .await
+                .get(&key)
+                .map(|b| (b.port, b.alias.clone(), b.backend, b.upstream_model_id.clone()));
+            if let Some((port, alias, backend, up_id)) = candidate {
                 let healthy = if backend == RuntimeBackend::Magnitude {
                     crate::magnitude::probe_magnitude_http(&self.http).await
                 } else {
                     server::probe_health(&self.http, "127.0.0.1", port).await
                 };
+                let mut map = self.backends.lock().await;
                 if healthy {
-                    b.last_used = Instant::now();
+                    if let Some(b) = map.get_mut(&key) {
+                        b.last_used = Instant::now();
+                    }
                     return Ok((alias, port, backend, up_id));
                 }
                 map.remove(&key);
@@ -207,18 +215,23 @@ impl RouterState {
 
         // Check if canonical alias is already loaded under a different query spelling
         {
-            let mut map = self.backends.lock().await;
-            if let Some(b) = map.get_mut(&canonical_key) {
-                let port = b.port;
-                let backend = b.backend;
-                let up_id = b.upstream_model_id.clone();
+            let candidate = self
+                .backends
+                .lock()
+                .await
+                .get(&canonical_key)
+                .map(|b| (b.port, b.backend, b.upstream_model_id.clone()));
+            if let Some((port, backend, up_id)) = candidate {
                 let healthy = if backend == RuntimeBackend::Magnitude {
                     crate::magnitude::probe_magnitude_http(&self.http).await
                 } else {
                     server::probe_health(&self.http, "127.0.0.1", port).await
                 };
+                let mut map = self.backends.lock().await;
                 if healthy {
-                    b.last_used = Instant::now();
+                    if let Some(b) = map.get_mut(&canonical_key) {
+                        b.last_used = Instant::now();
+                    }
                     return Ok((canonical_alias, port, backend, up_id));
                 }
                 map.remove(&canonical_key);
@@ -226,7 +239,13 @@ impl RouterState {
         }
 
         // Resolve runtime backend (Auto | LlamaServer | Magnitude) using GGUF metadata + host spec
-        let gguf_meta = crate::gguf::parse_gguf_metadata(&model.gguf_path).ok();
+        let gguf_path_clone = model.gguf_path.clone();
+        let gguf_meta = tokio::task::spawn_blocking(move || {
+            crate::gguf::parse_gguf_metadata(&gguf_path_clone).ok()
+        })
+        .await
+        .ok()
+        .flatten();
         let gpus = crate::hardware::query_gpus().await;
         let ram = crate::hardware::query_system_ram_async().await;
         let host_spec = crate::hf::HostSpec {
@@ -265,7 +284,7 @@ impl RouterState {
             }
             {
                 let mut mgr = self.mgr.lock().await;
-                let _ = mgr.stop(vport);
+                let _ = mgr.stop_async(vport).await;
             }
             self.backends.lock().await.remove(&vkey);
             self.emit(RouterEvent::IdleUnloaded { alias: valias });
@@ -297,7 +316,7 @@ impl RouterState {
             }
             {
                 let mut mgr = self.mgr.lock().await;
-                let _ = mgr.stop(vport);
+                let _ = mgr.stop_async(vport).await;
             }
             self.backends.lock().await.remove(&vkey);
             self.emit(RouterEvent::IdleUnloaded { alias: valias });
@@ -747,7 +766,7 @@ pub async fn run_router_server(
                             if save_slot {
                                 save_router_slot(&idle_state.http, port).await;
                             }
-                            idle_state.mgr.lock().await.stop(port).ok();
+                            idle_state.mgr.lock().await.stop_async(port).await.ok();
                             idle_state.backends.lock().await.remove(&key);
                             idle_state.emit(RouterEvent::IdleUnloaded { alias });
                         }

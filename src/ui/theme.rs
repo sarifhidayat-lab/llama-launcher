@@ -117,7 +117,7 @@ pub fn apply_liquid_glass_theme(ctx: &egui::Context) {
 
     visuals.window_corner_radius = CornerRadius::same(6);
     visuals.menu_corner_radius = CornerRadius::same(5);
-    visuals.window_stroke = Stroke::new(1.0, VS_BORDER_CONTROL);
+    visuals.window_stroke = Stroke::new(1.0_f32, VS_BORDER_CONTROL);
     visuals.window_shadow = Shadow {
         offset: [0, 8],
         blur: 20,
@@ -132,43 +132,43 @@ pub fn apply_liquid_glass_theme(ctx: &egui::Context) {
     };
 
     visuals.selection.bg_fill = Color32::from_rgb(38, 79, 120);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT_BLUE);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
     visuals.hyperlink_color = ACCENT_CYAN;
 
     // Non-interactive surfaces
     visuals.widgets.noninteractive.bg_fill = VS_SURFACE;
     visuals.widgets.noninteractive.weak_bg_fill = VS_SURFACE;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, VS_BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, VS_BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
     // Idle interactive widgets — Fluent subtle buttons (no heavy boxy borders at rest)
     visuals.widgets.inactive.bg_fill = VS_WIDGET_IDLE;
     visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(36, 36, 38);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, VS_BORDER_CONTROL);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, VS_BORDER_CONTROL);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
 
     // Hovered widgets
     visuals.widgets.hovered.bg_fill = VS_WIDGET_HOVER;
     visuals.widgets.hovered.weak_bg_fill = VS_WIDGET_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, VS_BORDER_HOVER);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, VS_BORDER_HOVER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
     visuals.widgets.hovered.expansion = 0.0;
 
     // Active / pressed widgets
     visuals.widgets.active.bg_fill = VS_WIDGET_ACTIVE;
     visuals.widgets.active.weak_bg_fill = VS_WIDGET_ACTIVE;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_BLUE);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
 
     // Open combo/menu
     visuals.widgets.open.bg_fill = VS_WIDGET_ACTIVE;
     visuals.widgets.open.weak_bg_fill = VS_WIDGET_ACTIVE;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT_BLUE);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.open.corner_radius = CornerRadius::same(4);
 
     visuals.striped = true;
@@ -212,7 +212,7 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
 pub fn glass_panel_frame(margin: Margin) -> Frame {
     Frame::new()
         .fill(VS_CHROME)
-        .stroke(Stroke::new(1.0, VS_BORDER))
+        .stroke(Stroke::new(1.0_f32, VS_BORDER))
         .inner_margin(margin)
 }
 
@@ -220,7 +220,7 @@ pub fn glass_panel_frame(margin: Margin) -> Frame {
 pub fn dock_container_frame() -> Frame {
     Frame::new()
         .fill(VS_SIDEBAR)
-        .stroke(Stroke::new(1.0, VS_BORDER))
+        .stroke(Stroke::new(1.0_f32, VS_BORDER))
         .inner_margin(Margin::ZERO)
 }
 
@@ -243,7 +243,7 @@ pub fn pill_tab<T: PartialEq>(
         .min_size(egui::vec2(78.0, 22.0))
         .fill(fill)
         .stroke(if active {
-            Stroke::new(1.0, VS_BORDER)
+            Stroke::new(1.0_f32, VS_BORDER)
         } else {
             Stroke::NONE
         })
@@ -262,7 +262,7 @@ pub fn pill_tab<T: PartialEq>(
                 egui::pos2(r.left() + 1.0, r.top() + 1.0),
                 egui::pos2(r.right() - 1.0, r.top() + 1.0),
             ],
-            Stroke::new(2.0, ACCENT_BLUE),
+            Stroke::new(2.0_f32, ACCENT_BLUE),
         );
         // Seamlessly erase bottom border so active tab merges into the document canvas
         ui.painter().line_segment(
@@ -270,7 +270,7 @@ pub fn pill_tab<T: PartialEq>(
                 egui::pos2(r.left() + 1.0, r.bottom()),
                 egui::pos2(r.right() - 1.0, r.bottom()),
             ],
-            Stroke::new(2.0, BG_CANVAS),
+            Stroke::new(2.0_f32, BG_CANVAS),
         );
     }
     if resp.clicked() {
@@ -283,7 +283,7 @@ pub fn pill_tab<T: PartialEq>(
 pub fn glass_card() -> Frame {
     Frame::new()
         .fill(VS_SURFACE)
-        .stroke(Stroke::new(1.0, VS_BORDER))
+        .stroke(Stroke::new(1.0_f32, VS_BORDER))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::same(9))
 }
@@ -292,7 +292,7 @@ pub fn glass_card() -> Frame {
 pub fn glass_card_active() -> Frame {
     Frame::new()
         .fill(Color32::from_rgb(24, 46, 68))
-        .stroke(Stroke::new(1.0, ACCENT_BLUE))
+        .stroke(Stroke::new(1.0_f32, ACCENT_BLUE))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::same(9))
 }
@@ -301,7 +301,7 @@ pub fn glass_card_active() -> Frame {
 pub fn glass_banner_info() -> Frame {
     Frame::new()
         .fill(Color32::from_rgb(25, 39, 52))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(0, 102, 174)))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0, 102, 174)))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(10, 6))
 }
@@ -310,7 +310,7 @@ pub fn glass_banner_info() -> Frame {
 pub fn glass_banner_warn() -> Frame {
     Frame::new()
         .fill(Color32::from_rgb(52, 43, 22))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(168, 134, 48)))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(168, 134, 48)))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(10, 6))
 }
@@ -319,15 +319,13 @@ pub fn glass_banner_warn() -> Frame {
 pub fn glass_console_frame() -> Frame {
     Frame::new()
         .fill(VS_INPUT)
-        .stroke(Stroke::new(1.0, VS_BORDER))
+        .stroke(Stroke::new(1.0_f32, VS_BORDER))
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::same(8))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerSide {
-    #[allow(dead_code)]
-    Left,
     Right,
 }
 
@@ -368,16 +366,6 @@ pub fn draw_side_drawer(
                 egui::pos2(screen.right() - drawer_w, screen.bottom()),
             ),
         ),
-        DrawerSide::Left => (
-            egui::Rect::from_min_max(
-                screen.min,
-                egui::pos2(screen.left() + drawer_w, screen.bottom()),
-            ),
-            egui::Rect::from_min_max(
-                egui::pos2(screen.left() + drawer_w, screen.top()),
-                screen.max,
-            ),
-        ),
     };
 
     // 1. Dimmed clickable scrim covering only the non-drawer area (never interferes with drawer ComboBoxes)
@@ -403,7 +391,7 @@ pub fn draw_side_drawer(
         .show(ctx, |ui| {
             let panel_frame = Frame::new()
                 .fill(BG_CANVAS)
-                .stroke(Stroke::new(1.0, VS_BORDER_CONTROL))
+                .stroke(Stroke::new(1.0_f32, VS_BORDER_CONTROL))
                 .shadow(Shadow {
                     offset: [if side == DrawerSide::Right { -6 } else { 6 }, 0],
                     blur: 22,
@@ -442,7 +430,7 @@ pub fn draw_side_drawer(
                                 center,
                                 11.0,
                                 bg,
-                                Stroke::new(1.0, VS_BORDER_CONTROL),
+                                Stroke::new(1.0_f32, VS_BORDER_CONTROL),
                             );
                             let x_col = if btn_resp.hovered() {
                                 TEXT_PRIMARY
@@ -452,11 +440,11 @@ pub fn draw_side_drawer(
                             let r = 4.0;
                             p.line_segment(
                                 [center + egui::vec2(-r, -r), center + egui::vec2(r, r)],
-                                Stroke::new(1.5, x_col),
+                                Stroke::new(1.5_f32, x_col),
                             );
                             p.line_segment(
                                 [center + egui::vec2(r, -r), center + egui::vec2(-r, r)],
-                                Stroke::new(1.5, x_col),
+                                Stroke::new(1.5_f32, x_col),
                             );
                             if btn_resp.on_hover_text("Close (Esc)").clicked() {
                                 close_clicked = true;

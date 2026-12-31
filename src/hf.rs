@@ -121,6 +121,7 @@ pub fn usable_ram_mib(total_ram_mib: u64) -> u64 {
     reserve_applied.min(pct_cap)
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostFit {
     FullGpu,
@@ -128,22 +129,6 @@ pub enum HostFit {
     CpuOnly,
     TooLarge,
     Unknown,
-}
-
-impl HostFit {
-    pub fn badge_label(self) -> &'static str {
-        match self {
-            Self::FullGpu => "Full GPU Offload",
-            Self::PartialGpu => "Hybrid Offload",
-            Self::CpuOnly => "CPU / RAM Fit",
-            Self::TooLarge => "Too Large",
-            Self::Unknown => "",
-        }
-    }
-
-    pub fn is_recommended_fit(self) -> bool {
-        matches!(self, Self::FullGpu | Self::PartialGpu | Self::CpuOnly)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,10 +212,6 @@ impl HybridOffloadTier {
             self,
             Self::MoeHybridFast | Self::MoeSsdStream | Self::DenseHybridMild | Self::HybridSlow
         )
-    }
-
-    pub fn fits_pc(self) -> bool {
-        self.fits_pc_with_magnitude(false)
     }
 
     pub fn fits_pc_with_magnitude(self, mag_installed: bool) -> bool {
@@ -338,6 +319,7 @@ pub fn classify_model_hybrid_offload(m: &HfModelSummary, host: HostSpec) -> Hybr
 }
 
 /// Evaluate how well a GGUF file size fits the user's GPU VRAM + System RAM.
+#[cfg(test)]
 pub fn estimate_host_fit(size_bytes: u64, host: HostSpec) -> HostFit {
     if size_bytes == 0 || (host.vram_mib == 0 && host.ram_mib == 0) {
         return HostFit::Unknown;
@@ -363,6 +345,7 @@ pub fn estimate_host_fit(size_bytes: u64, host: HostSpec) -> HostFit {
 }
 
 /// Estimate Q4_K_M footprint from parameter count (billions) to score catalog cards before file fetch.
+#[cfg(test)]
 pub fn estimate_model_fit_from_params(params_b: Option<f32>, host: HostSpec) -> HostFit {
     let Some(b) = params_b else {
         return HostFit::Unknown;

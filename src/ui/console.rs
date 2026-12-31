@@ -98,20 +98,22 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         if ui.small_button("Copy URL").clicked() {
             ui.ctx().copy_text(endpoint);
         }
-        if ui
-            .add_enabled(
-                status == InstanceStatus::Running,
-                egui::Button::new(
-                    egui::RichText::new("Open Chat UI")
-                        .color(theme::ACCENT_CYAN)
-                        .strong(),
-                ),
-            )
-            .on_hover_text(format!("Open built-in llama-server web chat ({webui_url})"))
-            .clicked()
-        {
-            if let Err(e) = hardware::open_in_browser(&webui_url) {
-                open_webui_err = Some(e);
+        if rec.backend != crate::model::RuntimeBackend::Magnitude {
+            if ui
+                .add_enabled(
+                    status == InstanceStatus::Running,
+                    egui::Button::new(
+                        egui::RichText::new("Open Chat UI")
+                            .color(theme::ACCENT_CYAN)
+                            .strong(),
+                    ),
+                )
+                .on_hover_text(format!("Open built-in llama-server web chat ({webui_url})"))
+                .clicked()
+            {
+                if let Err(e) = hardware::open_in_browser(&webui_url) {
+                    open_webui_err = Some(e);
+                }
             }
         }
         if ui
@@ -244,7 +246,14 @@ pub fn draw_console(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             .find(|p| p.id == rec.profile_id)
             .map(|p| p.params.api_key.clone())
             .unwrap_or_default();
-        app.trigger_quick_test(port, rec.host.clone(), rec.alias.clone(), api_key);
+        app.trigger_quick_test(
+            port,
+            rec.host.clone(),
+            rec.alias.clone(),
+            api_key,
+            rec.backend,
+            rec.magnitude_model_id.clone(),
+        );
     }
     if check_skills_clicked {
         app.trigger_skill_check(Some(port));

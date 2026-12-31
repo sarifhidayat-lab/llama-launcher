@@ -106,6 +106,7 @@ pub enum HardwareEvent {
         ram: Option<RamInfo>,
         disk: hardware::DiskIoRates,
         process_rss_mib: Option<u64>,
+        mag_placement: Option<hardware::ModelPlacement>,
     },
     Devices(Result<Vec<String>, String>),
     LocalBuild(Option<u32>),
@@ -133,10 +134,7 @@ pub enum AsyncUiEvent {
     SkillCheck(SkillVerificationReport),
     SkillSyncToast(String),
     StorageStats(store::StorageStats),
-    QuickTestResult {
-        port: u16,
-        result: Result<QuickTestOutput, String>,
-    },
+    QuickTestResult(Result<QuickTestOutput, String>),
 }
 
 pub struct HfJobUiState {
@@ -257,7 +255,12 @@ pub struct LlamaLauncherApp {
     pub show_prerun_dialog: bool,
     pub prerun_report: Option<crate::readiness::ReadinessReport>,
     pub confirm_stop_llama_for_mag: Option<(ModelEntry, LaunchProfile, LaunchMode)>,
+    pub confirm_slow_storage_for_mag:
+        Option<(ModelEntry, LaunchProfile, LaunchMode, hardware::StorageKind)>,
+    pub live_mag_placement: Option<hardware::ModelPlacement>,
     pub resolved_llama_exe: Option<PathBuf>,
+    pub resolved_mag_exe: Option<PathBuf>,
+    pub resolved_llama_bench: Option<PathBuf>,
     pub path_exists_cache: HashMap<PathBuf, bool>,
     pub pending_config_save_at: Option<Instant>,
     pub opencode_registered: HashSet<String>,
@@ -309,6 +312,7 @@ pub struct LlamaLauncherApp {
     pub monitor_interval_atomic: Arc<std::sync::atomic::AtomicU64>,
     pub monitor_notify: Arc<tokio::sync::Notify>,
     pub monitor_pid_atomic: Arc<std::sync::atomic::AtomicU32>,
+    pub monitor_mag_target: Arc<std::sync::Mutex<Option<(PathBuf, Option<String>, u64)>>>,
 
     // llama-server release downloader state
     pub latest_release: Option<Result<LlamaReleaseInfo, String>>,
@@ -349,6 +353,7 @@ impl LlamaLauncherApp {
         monitor_interval_atomic: Arc<std::sync::atomic::AtomicU64>,
         monitor_notify: Arc<tokio::sync::Notify>,
         monitor_pid_atomic: Arc<std::sync::atomic::AtomicU32>,
+        monitor_mag_target: Arc<std::sync::Mutex<Option<(PathBuf, Option<String>, u64)>>>,
     ) -> Self {
         let opencode_registered = opencode::list_registered_models(&config.opencode_config_path);
         let skills_list = skills::load_skills();
@@ -359,6 +364,12 @@ impl LlamaLauncherApp {
             None,
         );
         let resolved_llama_exe = hardware::resolve_executable(&config.llama_server_path);
+        let resolved_mag_exe =
+            crate::magnitude::detect_magnitude_binary(config.magnitude_path.as_deref());
+        let resolved_llama_bench = hardware::find_sibling_llama_bench(
+            &config.llama_server_path,
+            config.llama_bench_path.as_deref(),
+        );
         let cached_lan_ip = hardware::local_lan_ip();
         let (async_tx, async_rx) = mpsc::unbounded_channel();
         let (dl_tx, dl_rx) = mpsc::unbounded_channel();
@@ -409,7 +420,11 @@ impl LlamaLauncherApp {
             show_prerun_dialog: false,
             prerun_report: None,
             confirm_stop_llama_for_mag: None,
+            confirm_slow_storage_for_mag: None,
+            live_mag_placement: None,
             resolved_llama_exe,
+            resolved_mag_exe,
+            resolved_llama_bench,
             path_exists_cache: HashMap::new(),
             pending_config_save_at: None,
             opencode_registered,
@@ -471,6 +486,7 @@ impl LlamaLauncherApp {
             monitor_interval_atomic,
             monitor_notify,
             monitor_pid_atomic,
+            monitor_mag_target,
             latest_release: None,
             checking_release: false,
             selected_asset_idx: 0,
@@ -507,6 +523,15 @@ impl LlamaLauncherApp {
             hf_dl_rx,
             egui_ctx,
         };
+        app.refresh_readiness_report();
+        if !app.config.skip_prerun_check_on_startup
+            && app
+                .prerun_report
+                .as_ref()
+                .is_some_and(|r| r.has_required_startup_issue())
+        {
+            app.show_prerun_dialog = true;
+        }
         if auto_start_router {
             app.start_router();
         }
@@ -608,7 +633,15 @@ impl LlamaLauncherApp {
         });
     }
 
-    pub fn trigger_quick_test(&mut self, port: u16, host: String, alias: String, api_key: String) {
+    pub fn trigger_quick_test(
+        &mut self,
+        port: u16,
+        host: String,
+        alias: String,
+        api_key: String,
+        backend: crate::model::RuntimeBackend,
+        magnitude_model_id: Option<String>,
+    ) {
         if self.quick_test_running {
             return;
         }
@@ -625,19 +658,35 @@ impl LlamaLauncherApp {
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
             let connect_host = local_connect_host(&host);
-            let url = format!("http://{connect_host}:{port}/v1/chat/completions");
+            let is_mag = backend == crate::model::RuntimeBackend::Magnitude;
+            let url = if is_mag {
+                format!("http://{connect_host}:{port}/inference/v1/chat/completions")
+            } else {
+                format!("http://{connect_host}:{port}/v1/chat/completions")
+            };
+            let req_model = if is_mag {
+                magnitude_model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| if alias.is_empty() { "model" } else { alias.as_str() })
+            } else if alias.is_empty() {
+                "model"
+            } else {
+                alias.as_str()
+            };
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap_or_default();
             let body = serde_json::json!({
-                "model": if alias.is_empty() { "model" } else { alias.as_str() },
+                "model": req_model,
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": 160,
                 "temperature": 0.4,
             });
             let mut req = client.post(&url).json(&body);
-            if !api_key.trim().is_empty() {
+            if !is_mag && !api_key.trim().is_empty() {
                 req = req.bearer_auth(api_key.trim());
             }
             let started = Instant::now();
@@ -653,18 +702,28 @@ impl LlamaLauncherApp {
                             match resp.json::<serde_json::Value>().await {
                                 Err(e) => Err(format!("Invalid JSON: {e}")),
                                 Ok(v) => {
-                                    let reply = v["choices"][0]["message"]["content"]
+                                    let msg = &v["choices"][0]["message"];
+                                    let reply = msg["content"]
                                         .as_str()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| msg["reasoning_content"].as_str())
                                         .unwrap_or("")
                                         .trim()
                                         .to_string();
+                                    let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
                                     let timings = &v["timings"];
+                                    let usage = &v["usage"];
+                                    let tokens = timings["predicted_n"]
+                                        .as_u64()
+                                        .or_else(|| usage["completion_tokens"].as_u64())
+                                        .unwrap_or(0) as u32;
                                     let pp_tps = timings["prompt_per_second"].as_f64().unwrap_or(0.0);
-                                    let tg_tps = timings["predicted_per_second"].as_f64().unwrap_or(0.0);
+                                    let tg_tps = timings["predicted_per_second"]
+                                        .as_f64()
+                                        .unwrap_or_else(|| tokens as f64 / elapsed_s);
                                     let ttft_ms = timings["prompt_ms"]
                                         .as_f64()
-                                        .unwrap_or_else(|| started.elapsed().as_secs_f64() * 1000.0);
-                                    let tokens = timings["predicted_n"].as_u64().unwrap_or(0) as u32;
+                                        .unwrap_or(elapsed_s * 1000.0);
                                     Ok(QuickTestOutput {
                                         reply,
                                         ttft_ms,
@@ -678,7 +737,7 @@ impl LlamaLauncherApp {
                     }
                 }
             };
-            let _ = tx.send(AsyncUiEvent::QuickTestResult { port, result: res });
+            let _ = tx.send(AsyncUiEvent::QuickTestResult(res));
             ctx.request_repaint();
         });
     }
@@ -807,6 +866,10 @@ impl LlamaLauncherApp {
     pub fn select_llama_installation(&mut self, path: PathBuf) {
         self.config.llama_server_path = path.clone();
         self.resolved_llama_exe = hardware::resolve_executable(&path);
+        self.resolved_llama_bench = hardware::find_sibling_llama_bench(
+            &path,
+            self.config.llama_bench_path.as_deref(),
+        );
         self.path_exists_cache.clear();
         store::ensure_active_installation_listed(&mut self.config);
         self.save_config_quiet();
@@ -1412,7 +1475,11 @@ impl LlamaLauncherApp {
                     ram,
                     disk,
                     process_rss_mib,
+                    mag_placement,
                 } => {
+                    if let Some(p) = mag_placement {
+                        self.live_mag_placement = Some(p);
+                    }
                     let agg_gpu = hardware::aggregate_gpu_vram(&gpus);
                     let sample = TelemetrySample {
                         vram_used_mib: agg_gpu.as_ref().map(|g| g.used_mib).unwrap_or(0),
@@ -1441,6 +1508,9 @@ impl LlamaLauncherApp {
                 }
                 HardwareEvent::MagnitudeCaps(mc) => {
                     self.mag_caps = mc;
+                    self.resolved_mag_exe = crate::magnitude::detect_magnitude_binary(
+                        self.config.magnitude_path.as_deref(),
+                    );
                     if self.prerun_report.is_some() {
                         self.refresh_readiness_report();
                     }
@@ -1556,7 +1626,7 @@ impl LlamaLauncherApp {
                     self.scanning_storage = false;
                     self.storage_stats = Some(stats);
                 }
-                AsyncUiEvent::QuickTestResult { port: _, result } => {
+                AsyncUiEvent::QuickTestResult(result) => {
                     self.quick_test_running = false;
                     self.quick_test_cancel = None;
                     self.quick_test_output = Some(result);
@@ -1703,7 +1773,7 @@ impl LlamaLauncherApp {
         }
     }
 
-    fn sync_monitor_poller(&self) {
+    fn sync_monitor_poller(&mut self) {
         let panel_visible = self
             .dock
             .get(ToolWindowId::ResourceMonitor)
@@ -1722,14 +1792,35 @@ impl LlamaLauncherApp {
             self.monitor_notify.notify_one();
         }
         // Track the selected running instance PID (or first running instance) for RSS breakdown
-        let pid = self
+        let active_inst = self
             .selected_console_port
             .and_then(|p| self.instances.get(&p))
-            .or_else(|| self.instances.values().next())
-            .map(|inst| inst.snapshot.record.pid)
-            .unwrap_or(0);
+            .or_else(|| self.instances.values().next());
+        let pid = active_inst.map(|inst| inst.snapshot.record.pid).unwrap_or(0);
         self.monitor_pid_atomic
             .store(pid, std::sync::atomic::Ordering::Release);
+
+        // Sync Magnitude live-placement target (and clear stale placement on non-Magnitude / stopped)
+        let mag_target = active_inst.and_then(|inst| {
+            if inst.snapshot.record.backend != crate::model::RuntimeBackend::Magnitude {
+                return None;
+            }
+            let exe = self.resolved_mag_exe.clone()?;
+            let total_mib = self
+                .config
+                .models
+                .iter()
+                .find(|m| m.name == inst.snapshot.record.model_name)
+                .map(|m| m.size_bytes / (1024 * 1024))
+                .unwrap_or(0);
+            Some((exe, inst.snapshot.record.magnitude_model_id.clone(), total_mib))
+        });
+        if mag_target.is_none() {
+            self.live_mag_placement = None;
+        }
+        if let Ok(mut guard) = self.monitor_mag_target.lock() {
+            *guard = mag_target;
+        }
     }
 
     fn draw_resource_monitor(&mut self, ui: &mut egui::Ui) {
@@ -1824,14 +1915,33 @@ impl LlamaLauncherApp {
                     .map(|m| m.size_bytes / (1024 * 1024))
                     .unwrap_or(0);
                 let proc_rss = latest.as_ref().and_then(|s| s.process_rss_mib);
-                let breakdown = hardware::parse_model_memory_breakdown(
-                    inst.logs.iter().rev().take(200),
-                    model_size_mib,
-                    proc_rss,
-                );
+                let is_mag_inst =
+                    inst.snapshot.record.backend == crate::model::RuntimeBackend::Magnitude;
+                let breakdown = if is_mag_inst {
+                    self.live_mag_placement.clone().unwrap_or_else(|| {
+                        hardware::parse_model_memory_breakdown(
+                            inst.logs.iter().rev().take(200),
+                            model_size_mib,
+                            proc_rss,
+                        )
+                    })
+                } else {
+                    hardware::parse_model_memory_breakdown(
+                        inst.logs.iter().rev().take(200),
+                        model_size_mib,
+                        proc_rss,
+                    )
+                };
 
+                let live_tag = if is_mag_inst && breakdown.is_live {
+                    " [Magnitude live]"
+                } else if is_mag_inst {
+                    " [Magnitude est.]"
+                } else {
+                    ""
+                };
                 ui.weak(format!(
-                    "{} (:{})",
+                    "{} (:{}){live_tag}",
                     inst.snapshot.record.model_name, inst.snapshot.record.port
                 ));
                 let total = breakdown.total_model_mib.max(1) as f32;
@@ -2386,7 +2496,7 @@ impl LlamaLauncherApp {
                                     });
 
                                 if ui.button("+ Add Existing").clicked() {
-                                    let mut dlg = rfd::FileDialog::new();
+                                    let dlg = rfd::FileDialog::new();
                                     #[cfg(windows)]
                                     {
                                         dlg = dlg.add_filter("Executable", &["exe"]);
@@ -2423,10 +2533,7 @@ impl LlamaLauncherApp {
                                 );
                             }),
                         );
-                        let bench_detected = hardware::find_sibling_llama_bench(
-                            &self.config.llama_server_path,
-                            self.config.llama_bench_path.as_deref(),
-                        );
+                        let bench_detected = self.resolved_llama_bench.clone();
                         let mut trigger_bench_dl = false;
                         settings_row(
                             ui,
@@ -2461,6 +2568,152 @@ impl LlamaLauncherApp {
                     if let Some(first) = self.config.llama_installations.first() {
                         let p = first.path.clone();
                         self.select_llama_installation(p);
+                    }
+                }
+
+                ui.add_space(6.0);
+
+                // 1b. Magnitude CLI Backend (Optional SSD Expert Streaming Engine)
+                let mag_detected = self.resolved_mag_exe.clone();
+                let mag_summary = if self.mag_caps.installed && self.mag_caps.engine_present {
+                    let ver = self
+                        .mag_caps
+                        .version
+                        .as_deref()
+                        .unwrap_or("installed");
+                    let srv = if self.mag_caps.serve_running {
+                        ":10100 running"
+                    } else {
+                        ":10100 idle"
+                    };
+                    format!("{ver}  |  {srv}")
+                } else if self.mag_caps.installed {
+                    "CLI found (magnitude-acn missing)".to_string()
+                } else {
+                    "Not installed (optional)".to_string()
+                };
+                let mut trigger_mag_dl = false;
+                let mut trigger_mag_refresh = false;
+                let mut open_mag_cfg = false;
+                let mut located_mag_path: Option<PathBuf> = None;
+
+                editor::draw_section_card(
+                    ui,
+                    "settings_sec_magnitude",
+                    "Magnitude CLI Backend",
+                    &mag_summary,
+                    false,
+                    |ui| {
+                        settings_row(
+                            ui,
+                            "Status:",
+                            Box::new(|ui| {
+                                if self.mag_caps.installed && self.mag_caps.engine_present {
+                                    ui.colored_label(theme::ACCENT_GREEN, "Ready");
+                                    if let Some(ref p) = mag_detected {
+                                        ui.monospace(p.to_string_lossy().to_string());
+                                    }
+                                } else if self.mag_caps.installed {
+                                    ui.colored_label(
+                                        theme::ACCENT_AMBER,
+                                        "CLI found, but sibling magnitude-acn engine is missing",
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        theme::ACCENT_AMBER,
+                                        "Not installed (~140–160 MB optional download)",
+                                    );
+                                }
+                            }),
+                        );
+                        if !self.mag_caps.supported_families.is_empty() {
+                            settings_row(
+                                ui,
+                                "Supported Families:",
+                                Box::new(|ui| {
+                                    ui.weak(self.mag_caps.supported_families.join(", "));
+                                }),
+                            );
+                        }
+                        settings_row(
+                            ui,
+                            "Daemon (:10100):",
+                            Box::new(|ui| {
+                                if self.mag_caps.serve_running {
+                                    ui.colored_label(theme::ACCENT_CYAN, "Listening on :10100");
+                                } else {
+                                    ui.weak("Stopped (launched on demand)");
+                                }
+                            }),
+                        );
+                        settings_row(
+                            ui,
+                            "Actions:",
+                            Box::new(|ui| {
+                                let dl_lbl = if self.mag_caps.installed {
+                                    "Update Magnitude CLI"
+                                } else {
+                                    "Download Magnitude CLI"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        self.active_download.is_none(),
+                                        egui::Button::new(
+                                            egui::RichText::new(dl_lbl).color(theme::ACCENT_CYAN),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_mag_dl = true;
+                                }
+                                if ui.button("Locate...").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .set_title("Select magnitude CLI binary")
+                                        .pick_file()
+                                    {
+                                        located_mag_path = Some(p);
+                                    }
+                                }
+                                if ui.button("Refresh").clicked() {
+                                    trigger_mag_refresh = true;
+                                }
+                                if ui
+                                    .button("Open config.json")
+                                    .on_hover_text("Open ~/.magnitude/config.json")
+                                    .clicked()
+                                {
+                                    open_mag_cfg = true;
+                                }
+                            }),
+                        );
+                    },
+                );
+
+                if let Some(p) = located_mag_path {
+                    self.config.magnitude_path = Some(p.clone());
+                    self.save_config_quiet();
+                    self.send_cmd(AppCommand::RefreshMagnitude {
+                        mag_override: Some(p),
+                    });
+                    self.set_toast("Updated Magnitude CLI path");
+                }
+                if trigger_mag_dl {
+                    self.trigger_magnitude_install();
+                }
+                if trigger_mag_refresh {
+                    self.send_cmd(AppCommand::RefreshMagnitude {
+                        mag_override: self.config.magnitude_path.clone(),
+                    });
+                    self.set_toast("Refreshing Magnitude CLI status...");
+                }
+                if open_mag_cfg {
+                    let _ = crate::magnitude::ensure_auto_update_disabled();
+                    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+                    {
+                        let cfg_path = PathBuf::from(home).join(".magnitude").join("config.json");
+                        if let Err(e) = hardware::open_in_browser(&cfg_path.to_string_lossy()) {
+                            self.set_toast(format!("Failed to open config.json: {e}"));
+                        }
                     }
                 }
 
@@ -3250,6 +3503,18 @@ impl LlamaLauncherApp {
                     override_key,
                     mag_model_id,
                 );
+                if resolved_backend == crate::model::RuntimeBackend::Magnitude {
+                    ui.colored_label(
+                        theme::ACCENT_CYAN,
+                        egui::RichText::new(if self.connect_use_router {
+                            "Tip: Uncheck 'Use Auto-Model Router' to connect directly to :10100/inference/v1 with zero proxy hop."
+                        } else {
+                            "Direct Fast Path active: zero proxy hop straight to Magnitude :10100."
+                        })
+                        .small(),
+                    );
+                    ui.add_space(4.0);
+                }
                 ui.strong(&snippet.title);
                 ui.weak(&snippet.hint);
                 ui.add_space(6.0);
@@ -3370,32 +3635,31 @@ impl LlamaLauncherApp {
             &self.mag_caps,
         );
 
+        // Pre-launch readiness gate for blocking issues (missing llama-server, magnitude/magnitude-acn, GGUF, or :10100 conflict)
+        let running_ports: Vec<u16> = self.instances.keys().copied().collect();
+        let report = crate::readiness::evaluate_readiness(
+            &self.config,
+            &self.llama_caps,
+            &self.mag_caps,
+            &self.gpus,
+            Some(resolved.backend),
+            Some((&model, &profile)),
+            &running_ports,
+        );
+        if report.has_blocking() {
+            self.prerun_report = Some(report);
+            self.show_prerun_dialog = true;
+            self.set_toast("Setup required before launching — review Pre-Run Readiness Check.");
+            return;
+        }
+
         if resolved.backend == crate::model::RuntimeBackend::Magnitude {
-            let Some(mag_exe) =
-                crate::magnitude::detect_magnitude_binary(self.config.magnitude_path.as_deref())
-            else {
-                self.refresh_readiness_report();
-                self.show_prerun_dialog = true;
-                self.set_toast("Magnitude CLI is missing — install it from the Readiness Check dialog.");
-                return;
-            };
-            // Warn then stop if any llama-server instance is currently running
-            let has_llama = self
-                .instances
-                .values()
-                .any(|i| i.snapshot.record.backend == crate::model::RuntimeBackend::LlamaServer);
-            if has_llama {
-                self.confirm_stop_llama_for_mag = Some((model, profile, mode));
+            let storage_kind = hardware::detect_storage_kind(&model.gguf_path);
+            if storage_kind.is_slow() {
+                self.confirm_slow_storage_for_mag = Some((model, profile, mode, storage_kind));
                 return;
             }
-            self.send_cmd(AppCommand::LaunchMagnitude {
-                mag_exe,
-                model,
-                profile,
-                mode,
-            });
-            self.selected_console_port = Some(crate::magnitude::MAGNITUDE_PORT);
-            self.dock.focus_or_open(ToolWindowId::OutputConsole);
+            self.continue_magnitude_launch(model, profile, mode);
         } else {
             let port = profile.params.port;
             let (webui_config_path, mcp_config_path) = self.sync_active_skills_on_launch(port);
@@ -3413,18 +3677,26 @@ impl LlamaLauncherApp {
         }
     }
 
-    pub fn start_magnitude_benchmark(&mut self, model_path: PathBuf, base_params: ServerParams) {
+    pub fn start_magnitude_benchmark(
+        &mut self,
+        model_path: PathBuf,
+        model_size_bytes: u64,
+        base_params: ServerParams,
+        meta: Option<GgufMetadata>,
+        host_spec: hf::HostSpec,
+    ) {
         let Some(mag_exe) =
             crate::magnitude::detect_magnitude_binary(self.config.magnitude_path.as_deref())
         else {
             self.set_toast("Magnitude CLI is not installed.");
             return;
         };
+        let llama_exe = self.config.llama_server_path.clone();
         let cancel = CancellationToken::new();
         let grid = self.bench.mag_grid.clone();
         self.bench.running = true;
         self.bench.current_idx = 0;
-        self.bench.total = grid.expand(&base_params).len();
+        self.bench.total = grid.total_configs(&base_params);
         self.bench.current_label = "Starting Magnitude benchmark...".to_string();
         self.bench.results.clear();
         self.bench.winner_idx = None;
@@ -3432,18 +3704,106 @@ impl LlamaLauncherApp {
         self.bench.cancel = Some(cancel.clone());
 
         let tx = self.bench_tx.clone();
+        let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
             crate::benchmark::run_magnitude_benchmark_sweep(
                 mag_exe,
+                llama_exe,
                 model_path,
+                model_size_bytes,
                 base_params,
+                meta,
+                host_spec,
                 grid,
                 cancel,
                 tx,
-                Arc::new(|| {}),
+                Arc::new(move || ctx.request_repaint()),
             )
             .await;
         });
+    }
+
+    fn continue_magnitude_launch(
+        &mut self,
+        model: ModelEntry,
+        profile: LaunchProfile,
+        mode: LaunchMode,
+    ) {
+        let Some(mag_exe) =
+            crate::magnitude::detect_magnitude_binary(self.config.magnitude_path.as_deref())
+        else {
+            self.refresh_readiness_report();
+            self.show_prerun_dialog = true;
+            return;
+        };
+        // Warn then stop if any llama-server instance is currently running
+        let has_llama = self
+            .instances
+            .values()
+            .any(|i| i.snapshot.record.backend == crate::model::RuntimeBackend::LlamaServer);
+        if has_llama {
+            self.confirm_stop_llama_for_mag = Some((model, profile, mode));
+            return;
+        }
+        self.send_cmd(AppCommand::LaunchMagnitude {
+            mag_exe,
+            model,
+            profile,
+            mode,
+        });
+        self.selected_console_port = Some(crate::magnitude::MAGNITUDE_PORT);
+        self.dock.focus_or_open(ToolWindowId::OutputConsole);
+    }
+
+    fn draw_confirm_slow_storage_modal(&mut self, ctx: &egui::Context) {
+        let Some((model, profile, mode, kind)) = self.confirm_slow_storage_for_mag.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut proceed = false;
+        egui::Window::new("Slow Storage Detected for Magnitude")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.colored_label(
+                    theme::ACCENT_AMBER,
+                    format!(
+                        "'{}' appears to be stored on {} ({}).",
+                        model.name,
+                        kind.label(),
+                        model.gguf_path.display()
+                    ),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    "Magnitude SSD expert streaming requires fast NVMe/SSD random reads. Running from an HDD or network share will cause severe token generation slowdown.",
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            egui::RichText::new("Launch Anyway")
+                                .color(theme::ACCENT_AMBER)
+                                .strong(),
+                        )
+                        .clicked()
+                    {
+                        proceed = true;
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.confirm_slow_storage_for_mag = None;
+        }
+        if proceed {
+            self.continue_magnitude_launch(model, profile, mode);
+        }
     }
 
     fn draw_confirm_stop_llama_modal(&mut self, ctx: &egui::Context) {
@@ -3523,6 +3883,7 @@ impl LlamaLauncherApp {
                         };
                         ui.horizontal(|ui| {
                             ui.colored_label(col, egui::RichText::new(format!("[{icon}]")).strong());
+                            ui.weak(format!("[{}]", item.category));
                             ui.strong(item.label);
                             ui.weak(format!("— {}", item.detail));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3609,14 +3970,17 @@ impl eframe::App for LlamaLauncherApp {
         if let Some(ref tray) = self.tray {
             if let Some(act) = tray.poll_action() {
                 match act {
+                    #[cfg(any(windows, target_os = "macos", feature = "linux-tray"))]
                     crate::tray::TrayAction::ShowWindow => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
+                    #[cfg(any(windows, target_os = "macos", feature = "linux-tray"))]
                     crate::tray::TrayAction::StopAll => {
                         self.send_cmd(AppCommand::StopAll { done: None });
                         self.stop_router();
                     }
+                    #[cfg(any(windows, target_os = "macos", feature = "linux-tray"))]
                     crate::tray::TrayAction::Quit => {
                         self.tray_quit_requested = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3758,8 +4122,23 @@ impl eframe::App for LlamaLauncherApp {
                     };
                     ui.label(egui::RichText::new(msg_text).color(egui::Color32::WHITE));
 
-                    // Right-aligned System Telemetry strip (Monitor toggle + RAM + VRAM + GPU status)
+                    // Right-aligned System Telemetry strip (Readiness + Monitor toggle + RAM + VRAM + GPU status)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ready_badge = self
+                            .prerun_report
+                            .as_ref()
+                            .map(|r| r.summary_badge())
+                            .unwrap_or("Readiness");
+                        if ui
+                            .small_button(
+                                egui::RichText::new(ready_badge).color(egui::Color32::WHITE),
+                            )
+                            .on_hover_text("Open Pre-Run Readiness Check (runtimes, CLI, libs, storage & ports)")
+                            .clicked()
+                        {
+                            self.refresh_readiness_report();
+                            self.show_prerun_dialog = true;
+                        }
                         let mon_open = self.dock.is_open(ToolWindowId::ResourceMonitor);
                         let mon_lbl = if mon_open && self.monitor_enabled {
                             "● Monitor"
@@ -4081,7 +4460,7 @@ impl eframe::App for LlamaLauncherApp {
                 // Flush Document Tab Strip
                 egui::Frame::new()
                     .fill(theme::VS_CHROME)
-                    .stroke(egui::Stroke::new(1.0, theme::VS_BORDER))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::VS_BORDER))
                     .inner_margin(egui::Margin {
                         left: 6,
                         right: 6,
@@ -4245,6 +4624,7 @@ impl eframe::App for LlamaLauncherApp {
         }
 
         self.draw_prerun_readiness_dialog(ctx);
+        self.draw_confirm_slow_storage_modal(ctx);
         self.draw_confirm_stop_llama_modal(ctx);
 
         if self.toast.is_some() {
@@ -4307,7 +4687,7 @@ fn draw_area_chart(
     painter.rect_stroke(
         rect,
         3.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 70)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 70)),
         egui::StrokeKind::Inside,
     );
     let grid_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16);
@@ -4315,7 +4695,7 @@ fn draw_area_chart(
         let y = rect.max.y - rect.height() * frac;
         painter.line_segment(
             [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)],
-            egui::Stroke::new(1.0, grid_col),
+            egui::Stroke::new(1.0_f32, grid_col),
         );
     }
 
@@ -4335,17 +4715,20 @@ fn draw_area_chart(
         })
         .collect();
 
-    // Fill area using vertical strips (simple, convex-safe for egui)
-    for pair in line_pts.windows(2) {
-        let p0 = pair[0];
-        let p1 = pair[1];
-        let poly = vec![
-            p0,
-            p1,
-            egui::pos2(p1.x, rect.max.y),
-            egui::pos2(p0.x, rect.max.y),
-        ];
-        painter.add(egui::Shape::convex_polygon(poly, fill_col, egui::Stroke::NONE));
+    // Fill area with a single egui::Mesh (zero per-segment heap allocations)
+    let mut mesh = egui::Mesh::default();
+    let n = line_pts.len();
+    mesh.vertices.reserve(n * 2);
+    mesh.indices.reserve((n - 1) * 6);
+    for &p in &line_pts {
+        mesh.colored_vertex(p, fill_col);
+        mesh.colored_vertex(egui::pos2(p.x, rect.max.y), fill_col);
     }
-    painter.add(egui::Shape::line(line_pts, egui::Stroke::new(1.5, color)));
+    for i in 0..(n as u32 - 1) {
+        let base = i * 2;
+        mesh.add_triangle(base, base + 2, base + 1);
+        mesh.add_triangle(base + 1, base + 2, base + 3);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::line(line_pts, egui::Stroke::new(1.5_f32, color)));
 }

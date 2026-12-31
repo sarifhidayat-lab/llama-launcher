@@ -58,10 +58,7 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
     let gguf_meta = app.get_gguf_metadata(&gguf_path).as_ref().ok().cloned();
     let supports_mtp = gguf_meta.as_ref().map_or(true, |m| m.supports_mtp());
     let is_moe = gguf_meta.as_ref().is_some_and(|m| m.is_moe());
-    let detected_bench = crate::hardware::find_sibling_llama_bench(
-        &app.config.llama_server_path,
-        app.config.llama_bench_path.as_deref(),
-    );
+    let detected_bench = app.resolved_llama_bench.clone();
     let host_spec = crate::hf::HostSpec {
         vram_mib: crate::hardware::aggregate_gpu_vram(&app.gpus)
             .map(|g| g.total_mib)
@@ -83,9 +80,9 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         if is_mag_bench {
             ui.horizontal(|ui| {
                 ui.colored_label(theme::ACCENT_CYAN, "Magnitude CLI Benchmark");
-                ui.weak("— streaming OpenAI sweep (:10100/inference/v1) with per-run cache nonce");
-                let mag_count = app.bench.mag_grid.expand(&base_params).len();
-                ui.weak(format!("({mag_count} configs)"));
+                ui.weak("— single-daemon sweep (:10100/inference/v1) with warm-up & cache nonce");
+                let total_count = app.bench.mag_grid.total_configs(&base_params);
+                ui.weak(format!("({total_count} configs)"));
             });
             ui.add_space(4.0);
             ui.add_enabled_ui(!app.bench.running, |ui| {
@@ -107,7 +104,7 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                             &mut app.bench.mag_grid.compare_llama_baseline,
                             "Compare vs llama-server baseline",
                         )
-                        .on_hover_text("Opt-in: also benchmark llama-server if unchecked it runs Magnitude configs only.");
+                        .on_hover_text("Opt-in: runs 1 auto-tuned llama-server baseline per selected context (skips larger contexts if a smaller one fails).");
                         ui.label("");
                         ui.end_row();
                     });
@@ -143,7 +140,14 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                             .strong(),
                     );
                     if ui.add_enabled(app.mag_caps.installed, run_btn).clicked() {
-                        app.start_magnitude_benchmark(gguf_path.clone(), base_params.clone());
+                        let size_bytes = app.config.models[model_idx].size_bytes;
+                        app.start_magnitude_benchmark(
+                            gguf_path.clone(),
+                            size_bytes,
+                            base_params.clone(),
+                            gguf_meta.clone(),
+                            host_spec,
+                        );
                     }
                     if !app.mag_caps.installed {
                         ui.colored_label(theme::ACCENT_AMBER, "Magnitude CLI not installed.");

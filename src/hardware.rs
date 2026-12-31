@@ -766,6 +766,123 @@ pub fn query_disk_io_counters() -> Option<DiskIoSample> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageKind {
+    NvmeOrSsd,
+    RotationalHdd,
+    NetworkOrRemovable,
+    Unknown,
+}
+
+impl StorageKind {
+    pub fn is_slow(self) -> bool {
+        matches!(self, Self::RotationalHdd | Self::NetworkOrRemovable)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NvmeOrSsd => "NVMe / SSD",
+            Self::RotationalHdd => "Rotational HDD",
+            Self::NetworkOrRemovable => "Network / External Drive",
+            Self::Unknown => "Local Storage",
+        }
+    }
+}
+
+pub fn classify_mount_fstype(fstype: &str) -> Option<StorageKind> {
+    let lower = fstype.trim().to_ascii_lowercase();
+    if lower == "nfs"
+        || lower == "nfs4"
+        || lower == "cifs"
+        || lower.starts_with("smb")
+        || lower == "fuse.sshfs"
+    {
+        Some(StorageKind::NetworkOrRemovable)
+    } else {
+        None
+    }
+}
+
+/// Detect whether `path` resides on a fast NVMe/SSD, a slow rotational HDD, or a network/external mount.
+pub fn detect_storage_kind(path: &Path) -> StorageKind {
+    let s = path.to_string_lossy();
+    if s.starts_with("\\\\") || s.starts_with("//") {
+        return StorageKind::NetworkOrRemovable;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if s.starts_with("/Volumes/") {
+            return StorageKind::NetworkOrRemovable;
+        }
+        return StorageKind::NvmeOrSsd;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let probe_path = if path.exists() {
+            path.to_path_buf()
+        } else if let Some(p) = path.parent() {
+            p.to_path_buf()
+        } else {
+            return StorageKind::Unknown;
+        };
+        let canon_target = std::fs::canonicalize(&probe_path).unwrap_or(probe_path);
+        let target_str = canon_target.to_string_lossy();
+
+        // Check /proc/mounts for network filesystems (longest mount-point match; excludes WSL 9p/drvfs)
+        if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+            let mut best_len = 0usize;
+            let mut best_fstype: Option<String> = None;
+            for line in mounts.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 3 {
+                    let mp = cols[1].replace("\\040", " ");
+                    if target_str.starts_with(&mp) && mp.len() >= best_len {
+                        best_len = mp.len();
+                        best_fstype = Some(cols[2].to_string());
+                    }
+                }
+            }
+            if let Some(fs) = best_fstype {
+                if let Some(kind) = classify_mount_fstype(&fs) {
+                    return kind;
+                }
+            }
+        }
+
+        // Resolve st_dev -> /sys/dev/block/<maj>:<min> -> canonicalize -> check queue/rotational on device or parent
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(&canon_target) {
+            let dev = meta.dev();
+            let maj = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+            let min = (dev & 0xff) | ((dev >> 12) & !0xff);
+            let sys_dev = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
+            if let Ok(canon_sys) = std::fs::canonicalize(&sys_dev) {
+                for cand in [
+                    canon_sys.join("queue/rotational"),
+                    canon_sys
+                        .parent()
+                        .map(|p| p.join("queue/rotational"))
+                        .unwrap_or_default(),
+                ] {
+                    if let Ok(raw) = std::fs::read_to_string(&cand) {
+                        return match raw.trim() {
+                            "0" => StorageKind::NvmeOrSsd,
+                            "1" => StorageKind::RotationalHdd,
+                            _ => StorageKind::Unknown,
+                        };
+                    }
+                }
+            }
+        }
+        StorageKind::Unknown
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        StorageKind::Unknown
+    }
+}
+
 /// Query resident set size (RSS) in MiB for a running `llama-server` PID.
 pub fn query_process_rss_mib(pid: u32) -> Option<u64> {
     if pid == 0 {
@@ -999,5 +1116,30 @@ mod tests {
         let found = resolve_executable(Path::new("cmd"));
         assert!(found.is_some());
         assert!(resolve_executable(Path::new("definitely_not_a_real_binary_xyz_999")).is_none());
+    }
+
+    #[test]
+    fn classifies_network_and_local_storage_paths() {
+        assert_eq!(
+            classify_mount_fstype("nfs4"),
+            Some(StorageKind::NetworkOrRemovable)
+        );
+        assert_eq!(
+            classify_mount_fstype("cifs"),
+            Some(StorageKind::NetworkOrRemovable)
+        );
+        assert_eq!(
+            classify_mount_fstype("fuse.sshfs"),
+            Some(StorageKind::NetworkOrRemovable)
+        );
+        // WSL 9p / drvfs and local ext4 should not be flagged as network storage
+        assert_eq!(classify_mount_fstype("9p"), None);
+        assert_eq!(classify_mount_fstype("ext4"), None);
+        assert_eq!(
+            detect_storage_kind(Path::new("\\\\nas\\models\\qwen.gguf")),
+            StorageKind::NetworkOrRemovable
+        );
+        assert!(StorageKind::RotationalHdd.is_slow());
+        assert!(!StorageKind::NvmeOrSsd.is_slow());
     }
 }

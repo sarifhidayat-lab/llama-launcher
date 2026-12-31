@@ -407,6 +407,7 @@ impl ServerParams {
         warnings
     }
 
+    #[cfg(test)]
     pub fn validation_warnings(&self) -> Vec<String> {
         self.validation_warnings_with_fs(None, None)
     }

@@ -8,12 +8,9 @@ use std::path::Path;
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_STRING_BYTES: u64 = 1024 * 1024; // 1 MiB safety cap per string
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct GgufMetadata {
     pub architecture: String,
-    pub name: Option<String>,
-    pub file_type: Option<u32>,
     pub quant_label: Option<String>,
     pub block_count: Option<u32>,
     pub context_length: Option<u32>,
@@ -330,11 +327,6 @@ pub fn parse_gguf_metadata(path: &Path) -> Result<GgufMetadata, String> {
 
     Ok(GgufMetadata {
         architecture: arch,
-        name: kvs
-            .get("general.name")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        file_type,
         quant_label,
         block_count,
         context_length,

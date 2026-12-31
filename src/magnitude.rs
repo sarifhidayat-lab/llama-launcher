@@ -588,18 +588,61 @@ pub async fn resolve_magnitude_model_id(
     match_magnitude_model_id(&raw, gguf_path, override_id)
 }
 
-pub async fn apply_memory_and_model_settings(
+/// Compute conservative host-scaled (vram_reserve, ram_reserve) strings for Magnitude CLI.
+pub fn compute_auto_reserves(host: HostSpec) -> (String, String) {
+    let vram_res = if host.vram_mib == 0 {
+        String::new()
+    } else if host.vram_mib <= 6144 {
+        "512M".to_string()
+    } else if host.vram_mib <= 8192 {
+        "1G".to_string()
+    } else if host.vram_mib <= 16384 {
+        "1.5G".to_string()
+    } else {
+        "2G".to_string()
+    };
+
+    let ram_res = if host.ram_mib == 0 {
+        String::new()
+    } else if host.ram_mib <= 16384 {
+        "4G".to_string()
+    } else if host.ram_mib <= 32768 {
+        "5G".to_string()
+    } else {
+        "6G".to_string()
+    };
+
+    (vram_res, ram_res)
+}
+
+pub async fn apply_memory_and_model_settings_with_host(
     exe: &Path,
     model_id: &str,
     mp: &MagnitudeParams,
+    host: HostSpec,
 ) -> Result<(), String> {
+    // Reset global memory caps first so blank vram_max/ram_max never inherit a previous profile's limits.
+    let _ = run_cli_capture(exe, &["memory", "reset"], 10).await;
+
+    let (auto_vram_res, auto_ram_res) = compute_auto_reserves(host);
+    let eff_vram_res = if mp.vram_reserve.trim().is_empty() {
+        auto_vram_res.as_str()
+    } else {
+        mp.vram_reserve.trim()
+    };
+    let eff_ram_res = if mp.ram_reserve.trim().is_empty() {
+        auto_ram_res.as_str()
+    } else {
+        mp.ram_reserve.trim()
+    };
+
     let mut mem_args = vec!["memory", "set"];
     let mut owned: Vec<String> = Vec::new();
     for (flag, val) in [
         ("--vram-max", mp.vram_max.trim()),
-        ("--vram-reserve", mp.vram_reserve.trim()),
+        ("--vram-reserve", eff_vram_res),
         ("--ram-max", mp.ram_max.trim()),
-        ("--ram-reserve", mp.ram_reserve.trim()),
+        ("--ram-reserve", eff_ram_res),
     ] {
         if !val.is_empty() {
             owned.push(flag.to_string());
@@ -638,7 +681,6 @@ pub async fn stop_model(exe: &Path, model_id: Option<&str>) -> Result<(), String
     res.map(|_| ())
 }
 
-#[allow(dead_code)]
 pub async fn query_live_placement(
     exe: &Path,
     model_id: Option<&str>,
@@ -820,5 +862,25 @@ mod tests {
         assert_eq!(p.ssd_mib, 16384);
         assert_eq!(p.total_model_mib, 32768);
         assert!(p.is_live);
+    }
+
+    #[test]
+    fn auto_reserves_scale_with_host_vram_and_ram() {
+        assert_eq!(
+            compute_auto_reserves(HostSpec { vram_mib: 6144, ram_mib: 16384 }),
+            ("512M".to_string(), "4G".to_string())
+        );
+        assert_eq!(
+            compute_auto_reserves(HostSpec { vram_mib: 8192, ram_mib: 16384 }),
+            ("1G".to_string(), "4G".to_string())
+        );
+        assert_eq!(
+            compute_auto_reserves(HostSpec { vram_mib: 12288, ram_mib: 32768 }),
+            ("1.5G".to_string(), "5G".to_string())
+        );
+        assert_eq!(
+            compute_auto_reserves(HostSpec { vram_mib: 24576, ram_mib: 65536 }),
+            ("2G".to_string(), "6G".to_string())
+        );
     }
 }

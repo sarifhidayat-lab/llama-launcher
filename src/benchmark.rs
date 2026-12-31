@@ -156,6 +156,7 @@ impl BenchmarkGrid {
         }
     }
 
+    #[cfg(test)]
     pub fn expand(&self, base: &ServerParams) -> Vec<(String, ServerParams)> {
         self.expand_for_model(base, None)
     }
@@ -1055,20 +1056,25 @@ impl Default for MagnitudeBenchmarkGrid {
 }
 
 impl MagnitudeBenchmarkGrid {
-    pub fn expand(&self, base: &ServerParams) -> Vec<(String, ServerParams)> {
-        let mut ctxs = Vec::new();
+    pub fn selected_context_sizes(&self) -> Vec<(&'static str, u32)> {
+        let mut out = Vec::new();
         if self.ctx_32k {
-            ctxs.push("32k");
+            out.push(("32K", 32768));
         }
         if self.ctx_64k {
-            ctxs.push("64k");
+            out.push(("64K", 65536));
         }
         if self.ctx_128k {
-            ctxs.push("128k");
+            out.push(("128K", 131072));
         }
-        if ctxs.is_empty() {
-            ctxs.push("32k");
+        if out.is_empty() {
+            out.push(("32K", 32768));
         }
+        out
+    }
+
+    pub fn expand(&self, base: &ServerParams) -> Vec<(String, ServerParams)> {
+        let ctxs = self.selected_context_sizes();
 
         let mut drafters = Vec::new();
         if self.drafter_auto {
@@ -1082,17 +1088,28 @@ impl MagnitudeBenchmarkGrid {
         }
 
         let mut out = Vec::new();
-        for ctx in &ctxs {
+        for (ctx_lbl, ctx_tokens) in &ctxs {
             for dr in &drafters {
                 let mut p = base.clone();
                 p.runtime = crate::model::RuntimeBackend::Magnitude;
-                p.magnitude.context = (*ctx).to_string();
+                p.context_size = *ctx_tokens;
+                p.magnitude.context = ctx_lbl.to_ascii_lowercase();
                 p.magnitude.drafter = (*dr).to_string();
                 let dr_lbl = if *dr == "none" { "NoDraft" } else { "AutoDraft" };
-                out.push((format!("Mag_{}_{}", ctx.to_ascii_uppercase(), dr_lbl), p));
+                out.push((format!("Mag_{ctx_lbl}_{dr_lbl}"), p));
             }
         }
         out
+    }
+
+    pub fn total_configs(&self, base: &ServerParams) -> usize {
+        let mag = self.expand(base).len();
+        let baseline = if self.compare_llama_baseline {
+            self.selected_context_sizes().len()
+        } else {
+            0
+        };
+        mag + baseline
     }
 }
 
@@ -1102,6 +1119,32 @@ pub fn build_coding_prompt_with_nonce(target_k: u32, run_idx: usize) -> String {
         "# bench_run_id: {run_idx}\n{}",
         build_coding_prompt(target_k)
     )
+}
+
+/// Rough token count fallback (~4 chars/token) when a streaming endpoint omits `usage`.
+pub fn estimate_tokens_from_text(text: &str) -> u64 {
+    let chars = text.chars().count() as u64;
+    if chars == 0 {
+        0
+    } else {
+        (chars + 3) / 4
+    }
+}
+
+/// Extract non-empty streamed delta text across standard `content` and thinking-model `reasoning_content`/`reasoning`.
+pub fn extract_stream_delta_text(v: &serde_json::Value) -> Option<&str> {
+    for ptr in [
+        "/choices/0/delta/content",
+        "/choices/0/delta/reasoning_content",
+        "/choices/0/delta/reasoning",
+    ] {
+        if let Some(s) = v.pointer(ptr).and_then(|c| c.as_str()) {
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
 }
 
 /// Compute (ttft_ms, pp_tps, tg_tps) from streaming timestamps and token counts.
@@ -1126,18 +1169,29 @@ pub fn compute_streaming_metrics(
     (ttft_ms, pp_tps, tg_tps)
 }
 
-/// Run a streaming OpenAI-compatible benchmark sweep against Magnitude CLI (`:10100`).
+/// Run a streaming OpenAI-compatible benchmark sweep against Magnitude CLI (`:10100`),
+/// reusing a single daemon across rows and optionally running an apples-to-apples `llama-server` baseline matrix.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_magnitude_benchmark_sweep(
     mag_exe: PathBuf,
+    llama_exe: PathBuf,
     model_path: PathBuf,
+    model_size_bytes: u64,
     base_params: ServerParams,
+    meta: Option<crate::gguf::GgufMetadata>,
+    host_spec: crate::hf::HostSpec,
     grid: MagnitudeBenchmarkGrid,
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<BenchEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) {
     let configs = grid.expand(&base_params);
-    let total = configs.len();
+    let baseline_ctxs = if grid.compare_llama_baseline {
+        grid.selected_context_sizes()
+    } else {
+        Vec::new()
+    };
+    let total = configs.len() + baseline_ctxs.len();
     let emit = |ev: BenchEvent| {
         let _ = tx.send(ev);
         repaint();
@@ -1160,88 +1214,89 @@ pub async fn run_magnitude_benchmark_sweep(
         .build()
         .unwrap_or_default();
 
+    // Spawn a single `magnitude serve` daemon and reuse it across all Magnitude configs
+    let mut cmd = tokio::process::Command::new(&mag_exe);
+    cmd.arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = cmd.spawn() else {
+        emit(BenchEvent::LogLine(
+            "[bench] Failed to spawn magnitude serve".to_string(),
+        ));
+        emit(BenchEvent::Finished { cancelled: true });
+        return;
+    };
+
+    let mut ready = false;
+    let start_wait = Instant::now();
+    while start_wait.elapsed() < Duration::from_secs(45) {
+        if cancel.is_cancelled() {
+            let _ = child.kill().await;
+            emit(BenchEvent::Finished { cancelled: true });
+            return;
+        }
+        if crate::magnitude::probe_magnitude_http(&http).await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    if !ready {
+        let _ = child.kill().await;
+        emit(BenchEvent::LogLine(
+            "[bench] Magnitude daemon timed out on :10100".to_string(),
+        ));
+        emit(BenchEvent::Finished { cancelled: true });
+        return;
+    }
+
+    let model_id = match crate::magnitude::resolve_magnitude_model_id(
+        &mag_exe,
+        &model_path,
+        base_params.magnitude.model_id_override.as_str(),
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = child.kill().await;
+            emit(BenchEvent::LogLine(format!("[bench] {e}")));
+            emit(BenchEvent::Finished { cancelled: true });
+            return;
+        }
+    };
+
+    let url = format!(
+        "http://127.0.0.1:{}/inference/v1/chat/completions",
+        crate::magnitude::MAGNITUDE_PORT
+    );
+
     for (idx, (label, params)) in configs.into_iter().enumerate() {
         if cancel.is_cancelled() {
+            let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
+            let _ = child.kill().await;
             emit(BenchEvent::Finished { cancelled: true });
             return;
         }
         emit(BenchEvent::Progress {
-            index: idx,
+            index: idx + 1,
             total,
             current_label: label.clone(),
         });
 
-        let mut cmd = tokio::process::Command::new(&mag_exe);
-        cmd.arg("serve")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let Ok(mut child) = cmd.spawn() else {
-            let res = BenchmarkRunResult {
-                label,
-                params,
-                status: BenchmarkRunStatus::Failed("Failed to spawn magnitude serve".into()),
-                metrics: None,
-                score: 0.0,
-                stderr_tail: None,
-            };
-            emit(BenchEvent::RowFinished(res));
-            continue;
-        };
-
-        let mut ready = false;
-        let start_wait = Instant::now();
-        while start_wait.elapsed() < Duration::from_secs(45) {
-            if cancel.is_cancelled() {
-                let _ = child.kill().await;
-                emit(BenchEvent::Finished { cancelled: true });
-                return;
-            }
-            if crate::magnitude::probe_magnitude_http(&http).await {
-                ready = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(400)).await;
+        if idx > 0 {
+            let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
         }
-
-        if !ready {
-            let _ = child.kill().await;
-            let res = BenchmarkRunResult {
-                label,
-                params,
-                status: BenchmarkRunStatus::Failed("Magnitude daemon timed out on :10100".into()),
-                metrics: None,
-                score: 0.0,
-                stderr_tail: None,
-            };
-            emit(BenchEvent::RowFinished(res));
-            continue;
-        }
-
-        let model_id = match crate::magnitude::resolve_magnitude_model_id(
+        let _ = crate::magnitude::apply_memory_and_model_settings_with_host(
             &mag_exe,
-            &model_path,
-            params.magnitude.model_id_override.as_str(),
+            &model_id,
+            &params.magnitude,
+            host_spec,
         )
-        .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                let _ = child.kill().await;
-                let res = BenchmarkRunResult {
-                    label,
-                    params,
-                    status: BenchmarkRunStatus::Failed(e),
-                    metrics: None,
-                    score: 0.0,
-                    stderr_tail: None,
-                };
-                emit(BenchEvent::RowFinished(res));
-                continue;
-            }
-        };
+        .await;
 
-        let _ = crate::magnitude::apply_memory_and_model_settings(&mag_exe, &model_id, &params.magnitude).await;
         let load_res = tokio::time::timeout(
             Duration::from_secs(crate::magnitude::MAGNITUDE_LOAD_TIMEOUT_SECS),
             crate::magnitude::load_model(&mag_exe, &model_id),
@@ -1249,24 +1304,28 @@ pub async fn run_magnitude_benchmark_sweep(
         .await
         .unwrap_or_else(|_| Err("Timed out loading model in Magnitude".to_string()));
         if let Err(e) = load_res {
-            let _ = child.kill().await;
-            let res = BenchmarkRunResult {
+            emit(BenchEvent::RowFinished(BenchmarkRunResult {
                 label,
                 params,
                 status: BenchmarkRunStatus::Failed(e),
                 metrics: None,
                 score: 0.0,
                 stderr_tail: None,
-            };
-            emit(BenchEvent::RowFinished(res));
+            }));
             continue;
         }
 
+        // Unrelated 2-word warm-up so CUDA/Metal kernels warm without polluting coding prompt prefix cache
+        let warmup_body = json!({
+            "model": model_id,
+            "messages": [{"role": "user", "content": "Reply OK."}],
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "stream": false
+        });
+        let _ = http.post(&url).json(&warmup_body).send().await;
+
         let prompt = build_coding_prompt_with_nonce(grid.prompt_target_k, idx + 1);
-        let url = format!(
-            "http://127.0.0.1:{}/inference/v1/chat/completions",
-            crate::magnitude::MAGNITUDE_PORT
-        );
         let body = json!({
             "model": model_id,
             "messages": [{"role": "user", "content": prompt}],
@@ -1280,6 +1339,7 @@ pub async fn run_magnitude_benchmark_sweep(
         let mut ttft_ms: Option<f64> = None;
         let mut prompt_n: u64 = 0;
         let mut predicted_n: u64 = 0;
+        let mut streamed_text = String::new();
         let mut run_err: Option<String> = None;
 
         match http.post(&url).json(&body).send().await {
@@ -1306,18 +1366,22 @@ pub async fn run_magnitude_benchmark_sweep(
                                         continue;
                                     }
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                                        if ttft_ms.is_none()
-                                            && v.pointer("/choices/0/delta/content")
-                                                .and_then(|c| c.as_str())
-                                                .is_some_and(|s| !s.is_empty())
-                                        {
-                                            ttft_ms = Some(req_start.elapsed().as_secs_f64() * 1000.0);
+                                        if let Some(delta) = extract_stream_delta_text(&v) {
+                                            if ttft_ms.is_none() {
+                                                ttft_ms =
+                                                    Some(req_start.elapsed().as_secs_f64() * 1000.0);
+                                            }
+                                            streamed_text.push_str(delta);
                                         }
                                         if let Some(u) = v.get("usage") {
-                                            if let Some(pt) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
+                                            if let Some(pt) =
+                                                u.get("prompt_tokens").and_then(|x| x.as_u64())
+                                            {
                                                 prompt_n = pt;
                                             }
-                                            if let Some(ct) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
+                                            if let Some(ct) =
+                                                u.get("completion_tokens").and_then(|x| x.as_u64())
+                                            {
                                                 predicted_n = ct;
                                             }
                                         }
@@ -1342,8 +1406,6 @@ pub async fn run_magnitude_benchmark_sweep(
 
         let total_ms = req_start.elapsed().as_secs_f64() * 1000.0;
         let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
 
         let res = if let Some(err) = run_err {
             BenchmarkRunResult {
@@ -1355,6 +1417,12 @@ pub async fn run_magnitude_benchmark_sweep(
                 stderr_tail: None,
             }
         } else {
+            if prompt_n == 0 {
+                prompt_n = estimate_tokens_from_text(&prompt);
+            }
+            if predicted_n == 0 {
+                predicted_n = estimate_tokens_from_text(&streamed_text);
+            }
             let first_ms = ttft_ms.unwrap_or(total_ms);
             let (ttft_final, pp_tps, tg_tps) =
                 compute_streaming_metrics(first_ms, total_ms, prompt_n, predicted_n);
@@ -1383,7 +1451,79 @@ pub async fn run_magnitude_benchmark_sweep(
         emit(BenchEvent::RowFinished(res));
     }
 
-    emit(BenchEvent::Finished { cancelled: false });
+    // Tear down Magnitude daemon cleanly before optional llama-server baseline rows
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    if !baseline_ctxs.is_empty() && !cancel.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let mut tuned_base = base_params.clone();
+        tuned_base.runtime = crate::model::RuntimeBackend::LlamaServer;
+        tuned_base.fit_mode = true;
+        if let Some(ref m) = meta {
+            if m.is_moe() && tuned_base.n_cpu_moe.is_none() {
+                let gpus = hardware::query_gpus().await;
+                let ram = hardware::query_system_ram_async().await;
+                let cpu = hardware::query_cpu_topology();
+                let _ = crate::gguf::auto_configure_params(
+                    m,
+                    model_size_bytes,
+                    &gpus,
+                    &[],
+                    ram.as_ref(),
+                    Some(&cpu),
+                    &mut tuned_base,
+                );
+            }
+        }
+
+        let prompt = build_coding_prompt(grid.prompt_target_k);
+        let mag_count = total - baseline_ctxs.len();
+        let rep_wrap = Arc::new(move || repaint());
+        for (b_idx, (ctx_lbl, ctx_tokens)) in baseline_ctxs.into_iter().enumerate() {
+            if cancel.is_cancelled() {
+                let _ = tx.send(BenchEvent::Finished { cancelled: true });
+                return;
+            }
+            let overall_idx = mag_count + b_idx;
+            let lbl = format!("Llama_{ctx_lbl}_Base");
+            let _ = tx.send(BenchEvent::Progress {
+                index: overall_idx + 1,
+                total,
+                current_label: lbl.clone(),
+            });
+            let mut cand = tuned_base.clone();
+            cand.context_size = ctx_tokens;
+            cand.port = BENCH_TEMP_PORT;
+            let res = run_single_candidate(
+                &llama_exe,
+                &model_path,
+                overall_idx,
+                total,
+                &lbl,
+                &cand,
+                base_params.port,
+                grid.max_gen_tokens,
+                &prompt,
+                &http,
+                &cancel,
+                &tx,
+                &rep_wrap,
+            )
+            .await;
+            let failed = matches!(res.status, BenchmarkRunStatus::Failed(_));
+            let _ = tx.send(BenchEvent::RowFinished(res));
+            if failed {
+                let _ = tx.send(BenchEvent::LogLine(format!(
+                    "[bench] Skipping larger llama-server baseline contexts after {lbl} failed."
+                )));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+    }
+
+    let _ = tx.send(BenchEvent::Finished { cancelled: false });
 }
 
 #[cfg(test)]
@@ -1494,5 +1634,18 @@ mod tests {
         assert!((ttft - 500.0).abs() < 1e-3);
         assert!((pp - 2000.0).abs() < 1e-3);
         assert!((tg - 50.0).abs() < 1e-3);
+
+        assert_eq!(estimate_tokens_from_text(""), 0);
+        assert_eq!(estimate_tokens_from_text("abcd"), 1);
+        assert_eq!(estimate_tokens_from_text("abcdefgh"), 2);
+
+        let think_chunk = json!({"choices":[{"delta":{"reasoning_content":"step 1"}}]});
+        assert_eq!(extract_stream_delta_text(&think_chunk), Some("step 1"));
+        let content_chunk = json!({"choices":[{"delta":{"content":"hello"}}]});
+        assert_eq!(extract_stream_delta_text(&content_chunk), Some("hello"));
+
+        let mut with_base = grid.clone();
+        with_base.compare_llama_baseline = true;
+        assert_eq!(with_base.total_configs(&ServerParams::default()), 6); // 4 Mag + 2 baseline ctxs
     }
 }

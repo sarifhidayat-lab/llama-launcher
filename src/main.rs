@@ -185,7 +185,7 @@ fn main() -> eframe::Result<()> {
                                     }
                                 }
                                 AppCommand::Stop { port } => {
-                                    let _ = mgr.stop(port);
+                                    let _ = mgr.stop_async(port).await;
                                 }
                                 AppCommand::StopAll { done } => {
                                     mgr.stop_all();
@@ -239,12 +239,16 @@ fn main() -> eframe::Result<()> {
             ));
             let monitor_notify = Arc::new(tokio::sync::Notify::new());
             let monitor_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let monitor_mag_target: Arc<
+                std::sync::Mutex<Option<(std::path::PathBuf, Option<String>, u64)>>,
+            > = Arc::new(std::sync::Mutex::new(None));
 
             let ctx_hw = egui_ctx.clone();
             let mon_active = monitor_active.clone();
             let mon_interval = monitor_interval_ms.clone();
             let mon_notify = monitor_notify.clone();
             let mon_pid = monitor_pid.clone();
+            let mon_mag = monitor_mag_target.clone();
             rt.spawn(async move {
                 // One-shot startup snapshot for Status Bar, HF catalog & Auto-Configure
                 let init_gpus = hardware::query_gpus().await;
@@ -254,10 +258,12 @@ fn main() -> eframe::Result<()> {
                 ctx_hw.request_repaint();
 
                 let mut prev_disk: Option<(hardware::DiskIoSample, std::time::Instant)> = None;
+                let mut last_mag_query: Option<std::time::Instant> = None;
 
                 loop {
                     if !mon_active.load(std::sync::atomic::Ordering::Acquire) {
                         prev_disk = None;
+                        last_mag_query = None;
                         // Sleep indefinitely at 0% CPU until the monitor is opened & enabled
                         mon_notify.notified().await;
                         continue;
@@ -282,11 +288,28 @@ fn main() -> eframe::Result<()> {
                         None
                     };
 
+                    // Throttled (>=3s) live Magnitude placement query when Magnitude is active
+                    let mag_target = mon_mag.lock().ok().and_then(|g| g.clone());
+                    let mag_placement = if let Some((exe, mid, total_mib)) = mag_target {
+                        if last_mag_query
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                        {
+                            last_mag_query = Some(std::time::Instant::now());
+                            magnitude::query_live_placement(&exe, mid.as_deref(), total_mib).await
+                        } else {
+                            None
+                        }
+                    } else {
+                        last_mag_query = None;
+                        None
+                    };
+
                     let _ = hw_tx.try_send(HardwareEvent::Telemetry {
                         gpus,
                         ram,
                         disk: disk_rates,
                         process_rss_mib: proc_rss_mib,
+                        mag_placement,
                     });
                     ctx_hw.request_repaint();
 
@@ -313,6 +336,7 @@ fn main() -> eframe::Result<()> {
                 monitor_interval_ms,
                 monitor_notify,
                 monitor_pid,
+                monitor_mag_target,
             )))
         }),
     )

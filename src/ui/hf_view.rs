@@ -307,7 +307,7 @@ fn draw_model_card(
 
     egui::Frame::new()
         .fill(theme::VS_SURFACE)
-        .stroke(egui::Stroke::new(1.0, border_col))
+        .stroke(egui::Stroke::new(1.0_f32, border_col))
         .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(11, 9))
         .show(ui, |ui| {
@@ -743,7 +743,7 @@ fn draw_spec_badge(ui: &mut egui::Ui, label: &str, color: egui::Color32) {
     let stroke = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95);
     egui::Frame::new()
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0, stroke))
+        .stroke(egui::Stroke::new(1.0_f32, stroke))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
@@ -772,7 +772,7 @@ fn draw_hybrid_tier_pill(ui: &mut egui::Ui, tier: HybridOffloadTier, is_estimate
     let stroke = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95);
     egui::Frame::new()
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0, stroke))
+        .stroke(egui::Stroke::new(1.0_f32, stroke))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
@@ -907,7 +907,7 @@ fn render_readme_markdown(ui: &mut egui::Ui, md: &str) {
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgba_unmultiplied(0, 122, 204, 18))
                     .stroke(egui::Stroke::new(
-                        1.0,
+                        1.0_f32,
                         egui::Color32::from_rgba_unmultiplied(0, 122, 204, 70),
                     ))
                     .corner_radius(egui::CornerRadius::same(4))
@@ -968,7 +968,7 @@ fn render_markdown_table(ui: &mut egui::Ui, rows: &[Vec<String>], table_idx: usi
     ui.add_space(4.0);
     egui::Frame::new()
         .fill(theme::VS_INPUT)
-        .stroke(egui::Stroke::new(1.0, theme::VS_BORDER))
+        .stroke(egui::Stroke::new(1.0_f32, theme::VS_BORDER))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
@@ -1005,7 +1005,7 @@ fn render_code_block(ui: &mut egui::Ui, code: &str) {
     ui.add_space(3.0);
     egui::Frame::new()
         .fill(theme::VS_INPUT)
-        .stroke(egui::Stroke::new(1.0, theme::VS_BORDER))
+        .stroke(egui::Stroke::new(1.0_f32, theme::VS_BORDER))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {

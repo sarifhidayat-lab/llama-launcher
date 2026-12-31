@@ -334,7 +334,7 @@ fn icon_button(ui: &mut egui::Ui, icon: HeaderIcon, tooltip: &str) -> egui::Resp
     } else {
         theme::TEXT_PRIMARY
     };
-    let stroke = Stroke::new(1.3, color);
+    let stroke = Stroke::new(1.3_f32, color);
     let c = rect.center();
     let p = ui.painter();
 
@@ -433,7 +433,7 @@ pub fn draw_tool_window_header(
     let mut action = ToolHeaderAction::None;
     Frame::new()
         .fill(theme::VS_SURFACE_ACTIVE)
-        .stroke(Stroke::new(1.0, theme::VS_BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::VS_BORDER))
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -664,7 +664,7 @@ pub fn handle_drag_drop_overlay(ctx: &egui::Context, layout: &mut DockLayout) {
         painter.rect_stroke(
             preview_rect,
             CornerRadius::same(4),
-            Stroke::new(2.0, theme::ACCENT_BLUE),
+            Stroke::new(2.0_f32, theme::ACCENT_BLUE),
             egui::StrokeKind::Inside,
         );
     }
@@ -697,7 +697,7 @@ pub fn handle_drag_drop_overlay(ctx: &egui::Context, layout: &mut DockLayout) {
             Color32::from_rgba_unmultiplied(37, 37, 38, 230)
         };
         let stroke = Stroke::new(
-            1.5,
+            1.5_f32,
             if active {
                 Color32::WHITE
             } else {
@@ -732,7 +732,7 @@ pub fn handle_drag_drop_overlay(ctx: &egui::Context, layout: &mut DockLayout) {
         painter.rect_stroke(
             pill,
             CornerRadius::same(4),
-            Stroke::new(1.0, theme::ACCENT_BLUE),
+            Stroke::new(1.0_f32, theme::ACCENT_BLUE),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -759,7 +759,7 @@ pub fn handle_drag_drop_overlay(ctx: &egui::Context, layout: &mut DockLayout) {
 pub fn flyout_frame() -> Frame {
     Frame::new()
         .fill(theme::VS_SURFACE)
-        .stroke(Stroke::new(1.0, theme::ACCENT_BLUE))
+        .stroke(Stroke::new(1.0_f32, theme::ACCENT_BLUE))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(6))
         .shadow(Shadow {
@@ -774,7 +774,7 @@ pub fn flyout_frame() -> Frame {
 pub fn rail_frame() -> Frame {
     Frame::new()
         .fill(theme::VS_CHROME)
-        .stroke(Stroke::new(1.0, theme::VS_BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::VS_BORDER))
         .inner_margin(Margin::symmetric(3, 4))
 }
 
@@ -796,7 +796,7 @@ pub fn draw_rail_icon_button(
         Color32::TRANSPARENT
     };
     let border = if active {
-        Stroke::new(1.0, theme::ACCENT_BLUE)
+        Stroke::new(1.0_f32, theme::ACCENT_BLUE)
     } else {
         Stroke::NONE
     };
@@ -809,7 +809,7 @@ pub fn draw_rail_icon_button(
         theme::TEXT_SECONDARY
     };
     let c = rect.center();
-    let st = Stroke::new(1.4, fg);
+    let st = Stroke::new(1.4_f32, fg);
 
     match id {
         ToolWindowId::ModelsExplorer => {

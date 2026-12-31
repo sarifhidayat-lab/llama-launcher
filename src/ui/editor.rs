@@ -287,6 +287,23 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         .as_ref()
         .map(|p| app.check_path_exists_cached(p));
     let model_size_bytes = model_clone.size_bytes;
+    let host_spec_ed = crate::hf::HostSpec {
+        vram_mib: crate::hardware::aggregate_gpu_vram(&gpus_snap)
+            .map(|g| g.total_mib)
+            .unwrap_or(0),
+        ram_mib: ram_snap.as_ref().map(|r| r.total_mib).unwrap_or(0),
+    };
+    let resolved_ed = crate::magnitude::resolve_runtime_backend(
+        profile_clone.params.runtime,
+        profile_clone.params.server_mode,
+        gguf_meta.as_ref().ok(),
+        &model_clone.name,
+        model_size_bytes,
+        host_spec_ed,
+        &app.mag_caps,
+    );
+    let is_magnitude = resolved_ed.backend == crate::model::RuntimeBackend::Magnitude;
+    let (auto_vram_res, auto_ram_res) = crate::magnitude::compute_auto_reserves(host_spec_ed);
     let mut auto_toast: Option<String> = None;
 
     // Form Body
@@ -461,7 +478,189 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 pair_gap,
             };
 
-            // Section 1: Server & Reasoning (Expanded by default)
+            // Section 0 (when Magnitude is active): Magnitude CLI Settings
+            if is_magnitude {
+                let ctx_disp = if p.magnitude.context.trim().is_empty() {
+                    "auto"
+                } else {
+                    p.magnitude.context.trim()
+                };
+                let dr_disp = if p.magnitude.drafter.trim().is_empty() {
+                    "auto"
+                } else {
+                    p.magnitude.drafter.trim()
+                };
+                let mag_summary = format!(":10100  |  ctx:{ctx_disp}  |  drafter:{dr_disp}");
+                draw_section_card(
+                    ui,
+                    "editor_sec_magnitude",
+                    "Magnitude Settings",
+                    &mag_summary,
+                    true,
+                    |ui| {
+                        draw_form_row(
+                            ui,
+                            cols,
+                            p,
+                            &mut changed,
+                            "Context:",
+                            |ui, w, p, ch| {
+                                let cur = if p.magnitude.context.trim().is_empty() {
+                                    "auto".to_string()
+                                } else {
+                                    p.magnitude.context.clone()
+                                };
+                                egui::ComboBox::from_id_salt("mag_ctx_combo")
+                                    .width(w)
+                                    .selected_text(&cur)
+                                    .show_ui(ui, |ui| {
+                                        for opt in ["auto", "32k", "64k", "128k"] {
+                                            if ui.selectable_label(cur == opt, opt).clicked() {
+                                                p.magnitude.context = if opt == "auto" {
+                                                    String::new()
+                                                } else {
+                                                    opt.to_string()
+                                                };
+                                                *ch = true;
+                                            }
+                                        }
+                                    });
+                            },
+                            "Drafter:",
+                            |ui, w, p, ch| {
+                                let cur = if p.magnitude.drafter.trim().is_empty() {
+                                    "auto".to_string()
+                                } else {
+                                    p.magnitude.drafter.clone()
+                                };
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt("mag_drafter_combo")
+                                        .width((w * 0.48).max(76.0))
+                                        .selected_text(if cur == "auto" || cur == "none" {
+                                            cur.as_str()
+                                        } else {
+                                            "custom"
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for opt in ["auto", "none"] {
+                                                if ui.selectable_label(cur == opt, opt).clicked() {
+                                                    p.magnitude.drafter = opt.to_string();
+                                                    *ch = true;
+                                                }
+                                            }
+                                        });
+                                    *ch |= ui
+                                        .add_sized(
+                                            [(w * 0.50).max(70.0), 22.0],
+                                            egui::TextEdit::singleline(&mut p.magnitude.drafter)
+                                                .hint_text("auto / none / ID"),
+                                        )
+                                        .changed();
+                                });
+                            },
+                        );
+
+                        let vram_hint = if auto_vram_res.is_empty() {
+                            "auto".to_string()
+                        } else {
+                            format!("auto: {auto_vram_res}")
+                        };
+                        let ram_hint = if auto_ram_res.is_empty() {
+                            "auto".to_string()
+                        } else {
+                            format!("auto: {auto_ram_res}")
+                        };
+                        draw_form_row(
+                            ui,
+                            cols,
+                            p,
+                            &mut changed,
+                            "VRAM Max:",
+                            |ui, w, p, ch| {
+                                *ch |= ui
+                                    .add_sized(
+                                        [w, 22.0],
+                                        egui::TextEdit::singleline(&mut p.magnitude.vram_max)
+                                            .hint_text("auto (uncapped, e.g. 8G)"),
+                                    )
+                                    .changed();
+                            },
+                            "VRAM Reserve:",
+                            |ui, w, p, ch| {
+                                *ch |= ui
+                                    .add_sized(
+                                        [w, 22.0],
+                                        egui::TextEdit::singleline(&mut p.magnitude.vram_reserve)
+                                            .hint_text(&vram_hint),
+                                    )
+                                    .changed();
+                            },
+                        );
+
+                        draw_form_row(
+                            ui,
+                            cols,
+                            p,
+                            &mut changed,
+                            "RAM Max:",
+                            |ui, w, p, ch| {
+                                *ch |= ui
+                                    .add_sized(
+                                        [w, 22.0],
+                                        egui::TextEdit::singleline(&mut p.magnitude.ram_max)
+                                            .hint_text("auto (uncapped, e.g. 24G)"),
+                                    )
+                                    .changed();
+                            },
+                            "RAM Reserve:",
+                            |ui, w, p, ch| {
+                                *ch |= ui
+                                    .add_sized(
+                                        [w, 22.0],
+                                        egui::TextEdit::singleline(&mut p.magnitude.ram_reserve)
+                                            .hint_text(&ram_hint),
+                                    )
+                                    .changed();
+                            },
+                        );
+
+                        draw_form_row(
+                            ui,
+                            cols,
+                            p,
+                            &mut changed,
+                            "Model ID Override:",
+                            |ui, w, p, ch| {
+                                *ch |= ui
+                                    .add_sized(
+                                        [w, 22.0],
+                                        egui::TextEdit::singleline(
+                                            &mut p.magnitude.model_id_override,
+                                        )
+                                        .hint_text("auto-discover from GGUF"),
+                                    )
+                                    .changed();
+                            },
+                            "Endpoint:",
+                            |ui, _w, _p, _ch| {
+                                ui.monospace("http://127.0.0.1:10100/inference/v1");
+                            },
+                        );
+
+                        ui.add_space(4.0);
+                        ui.colored_label(
+                            theme::ACCENT_CYAN,
+                            egui::RichText::new(
+                                "Skills load via your coding agent's skills folder (OpenCode / Claude Code / Cursor). llama-server cards below stay collapsed by default while Magnitude is active.",
+                            )
+                            .small(),
+                        );
+                    },
+                );
+                ui.add_space(6.0);
+            }
+
+            // Section 1: Server & Reasoning (Expanded by default for llama-server)
             let srv_summary = format!(
                 ":{}  |  {}  |  {}  |  {}",
                 p.port,
@@ -474,7 +673,7 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 "editor_sec_srv",
                 "Server & Reasoning",
                 &srv_summary,
-                true,
+                !is_magnitude,
                 |ui| {
                     draw_form_row(
                         ui,
@@ -742,7 +941,7 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 "editor_sec_hw",
                 "Hardware, Context & KV Cache",
                 &hw_summary,
-                true,
+                !is_magnitude,
                 |ui| {
                     draw_form_row(
                         ui,
@@ -1447,7 +1646,7 @@ pub fn draw_section_card(
 
     egui::Frame::new()
         .fill(theme::VS_SURFACE)
-        .stroke(egui::Stroke::new(1.0, theme::VS_BORDER))
+        .stroke(egui::Stroke::new(1.0_f32, theme::VS_BORDER))
         .corner_radius(egui::CornerRadius::same(5))
         .inner_margin(egui::Margin::same(0))
         .show(ui, |ui| {
@@ -1485,20 +1684,20 @@ pub fn draw_section_card(
             if is_open {
                 p.line_segment(
                     [egui::pos2(cx - 4.0, cy - 2.0), egui::pos2(cx, cy + 2.5)],
-                    egui::Stroke::new(1.5, chev_col),
+                    egui::Stroke::new(1.5_f32, chev_col),
                 );
                 p.line_segment(
                     [egui::pos2(cx, cy + 2.5), egui::pos2(cx + 4.0, cy - 2.0)],
-                    egui::Stroke::new(1.5, chev_col),
+                    egui::Stroke::new(1.5_f32, chev_col),
                 );
             } else {
                 p.line_segment(
                     [egui::pos2(cx - 2.0, cy - 4.0), egui::pos2(cx + 2.5, cy)],
-                    egui::Stroke::new(1.5, chev_col),
+                    egui::Stroke::new(1.5_f32, chev_col),
                 );
                 p.line_segment(
                     [egui::pos2(cx + 2.5, cy), egui::pos2(cx - 2.0, cy + 4.0)],
-                    egui::Stroke::new(1.5, chev_col),
+                    egui::Stroke::new(1.5_f32, chev_col),
                 );
             }
 

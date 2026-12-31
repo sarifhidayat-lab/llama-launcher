@@ -10,14 +10,11 @@ pub enum ReadinessStatus {
     Blocking,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadinessAction {
     None,
     DownloadLlamaCpp,
-    LocateLlamaServer,
     DownloadMagnitude,
-    LocateMagnitude,
     OpenSettings,
 }
 
@@ -25,7 +22,6 @@ pub enum ReadinessAction {
 pub struct ReadinessItem {
     pub id: &'static str,
     pub label: &'static str,
-    #[allow(dead_code)]
     pub category: &'static str,
     pub status: ReadinessStatus,
     pub detail: String,
@@ -48,7 +44,6 @@ impl ReadinessReport {
             .any(|i| i.status == ReadinessStatus::Blocking && i.id == "llama_server")
     }
 
-    #[allow(dead_code)]
     pub fn summary_badge(&self) -> &'static str {
         if self.has_blocking() {
             "Setup Required"
@@ -266,6 +261,32 @@ pub fn evaluate_readiness(
             },
             action: ReadinessAction::None,
         });
+
+        if target_runtime == Some(RuntimeBackend::Magnitude) && model.gguf_path.exists() {
+            let kind = hardware::detect_storage_kind(&model.gguf_path);
+            items.push(ReadinessItem {
+                id: "model_storage_speed",
+                label: "Model Storage Speed",
+                category: "Storage",
+                status: if kind.is_slow() {
+                    ReadinessStatus::OptionalMissing
+                } else {
+                    ReadinessStatus::Ready
+                },
+                detail: if kind.is_slow() {
+                    format!(
+                        "{} detected — move GGUF to NVMe/SSD for usable Magnitude expert streaming.",
+                        kind.label()
+                    )
+                } else {
+                    format!(
+                        "{} — suitable for Magnitude SSD expert streaming.",
+                        kind.label()
+                    )
+                },
+                action: ReadinessAction::None,
+            });
+        }
     }
 
     // 6. External Magnitude Daemon Conflict Check (:10100)

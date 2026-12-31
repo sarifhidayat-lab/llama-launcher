@@ -666,8 +666,6 @@ pub async fn download_and_install_llama_asset(
 #[derive(Debug, Clone)]
 pub struct MagnitudeReleaseInfo {
     pub tag_name: String,
-    #[allow(dead_code)]
-    pub html_url: String,
     pub cli_asset: Option<ReleaseAsset>,
     pub engine_asset: Option<ReleaseAsset>,
 }
@@ -774,10 +772,6 @@ fn pick_magnitude_release(list: &[serde_json::Value]) -> Option<MagnitudeRelease
             continue;
         }
         let tag_name = val["tag_name"].as_str().unwrap_or("latest").to_string();
-        let html_url = val["html_url"]
-            .as_str()
-            .unwrap_or("https://github.com/magnitudedev/magnitude/releases")
-            .to_string();
         let mut all_assets = Vec::new();
         if let Some(arr) = val["assets"].as_array() {
             for item in arr {
@@ -802,7 +796,6 @@ fn pick_magnitude_release(list: &[serde_json::Value]) -> Option<MagnitudeRelease
         if cli_asset.is_some() && engine_asset.is_some() {
             return Some(MagnitudeReleaseInfo {
                 tag_name,
-                html_url,
                 cli_asset,
                 engine_asset,
             });

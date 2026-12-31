@@ -1,7 +1,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
+    #[cfg(any(windows, target_os = "macos", feature = "linux-tray"))]
     ShowWindow,
+    #[cfg(any(windows, target_os = "macos", feature = "linux-tray"))]
     StopAll,
+    #[cfg(any(windows, target_os = "macos", feature = "linux-tray"))]
     Quit,
 }
 
@@ -53,10 +56,6 @@ mod inner {
             })
         }
 
-        pub fn set_tooltip(&self, text: &str) {
-            let _ = self._tray.set_tooltip(Some(text));
-        }
-
         pub fn poll_action(&self) -> Option<TrayAction> {
             if let Ok(ev) = MenuEvent::receiver().try_recv() {
                 if ev.id == self.id_show {
@@ -88,8 +87,6 @@ mod inner {
         pub fn new() -> Result<Self, String> {
             Err("System tray on Linux requires compiling with --features linux-tray".to_string())
         }
-
-        pub fn set_tooltip(&self, _text: &str) {}
 
         pub fn poll_action(&self) -> Option<TrayAction> {
             None

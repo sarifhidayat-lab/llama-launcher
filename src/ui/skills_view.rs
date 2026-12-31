@@ -59,7 +59,7 @@ pub fn draw_skills_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         let x = div_rect.center().x;
         ui.painter().line_segment(
             [egui::pos2(x, div_rect.top()), egui::pos2(x, div_rect.bottom())],
-            egui::Stroke::new(1.0, theme::VS_BORDER),
+            egui::Stroke::new(1.0_f32, theme::VS_BORDER),
         );
 
         // Right Pane: Online Skills (GitHub Registries + MCP Market Companion)
@@ -1298,7 +1298,7 @@ pub fn draw_skill_check_drawer(app: &mut LlamaLauncherApp, ctx: &egui::Context) 
             );
             egui::Frame::new()
                 .fill(fill)
-                .stroke(egui::Stroke::new(1.0, stroke))
+                .stroke(egui::Stroke::new(1.0_f32, stroke))
                 .corner_radius(egui::CornerRadius::same(5))
                 .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
