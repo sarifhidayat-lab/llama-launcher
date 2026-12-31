@@ -34,6 +34,8 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
         .instances
         .get(&port)
         .is_some_and(|i| i.snapshot.record.profile_id == profile_clone.id);
+    let resolved_rt = app.resolve_profile_runtime(&model_clone, &profile_clone);
+    let is_magnitude = resolved_rt.backend == crate::model::RuntimeBackend::Magnitude;
 
     // Top Action Bar inside a crisp Liquid Glass Hero Card
     theme::glass_card().show(ui, |ui| {
@@ -99,26 +101,6 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 app.connect_drawer_open = true;
             }
 
-            let gguf_meta_rt = app
-                .get_gguf_metadata(&model_clone.gguf_path)
-                .as_ref()
-                .ok()
-                .cloned();
-            let host_spec_rt = crate::hf::HostSpec {
-                vram_mib: crate::hardware::aggregate_gpu_vram(&app.gpus)
-                    .map(|g| g.total_mib)
-                    .unwrap_or(0),
-                ram_mib: app.ram.as_ref().map(|r| r.total_mib).unwrap_or(0),
-            };
-            let resolved_rt = crate::magnitude::resolve_runtime_backend(
-                profile_clone.params.runtime,
-                profile_clone.params.server_mode,
-                gguf_meta_rt.as_ref(),
-                &model_clone.name,
-                model_clone.size_bytes,
-                host_spec_rt,
-                &app.mag_caps,
-            );
             ui.separator();
             ui.label("Runtime:");
             if let Some(prof) = app.config.models[model_idx].active_profile_mut() {
@@ -293,16 +275,6 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             .unwrap_or(0),
         ram_mib: ram_snap.as_ref().map(|r| r.total_mib).unwrap_or(0),
     };
-    let resolved_ed = crate::magnitude::resolve_runtime_backend(
-        profile_clone.params.runtime,
-        profile_clone.params.server_mode,
-        gguf_meta.as_ref().ok(),
-        &model_clone.name,
-        model_size_bytes,
-        host_spec_ed,
-        &app.mag_caps,
-    );
-    let is_magnitude = resolved_ed.backend == crate::model::RuntimeBackend::Magnitude;
     let (auto_vram_res, auto_ram_res) = crate::magnitude::compute_auto_reserves(host_spec_ed);
     let mut auto_toast: Option<String> = None;
 
@@ -480,183 +452,7 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
 
             // Section 0 (when Magnitude is active): Magnitude CLI Settings
             if is_magnitude {
-                let ctx_disp = if p.magnitude.context.trim().is_empty() {
-                    "auto"
-                } else {
-                    p.magnitude.context.trim()
-                };
-                let dr_disp = if p.magnitude.drafter.trim().is_empty() {
-                    "auto"
-                } else {
-                    p.magnitude.drafter.trim()
-                };
-                let mag_summary = format!(":10100  |  ctx:{ctx_disp}  |  drafter:{dr_disp}");
-                draw_section_card(
-                    ui,
-                    "editor_sec_magnitude",
-                    "Magnitude Settings",
-                    &mag_summary,
-                    true,
-                    |ui| {
-                        draw_form_row(
-                            ui,
-                            cols,
-                            p,
-                            &mut changed,
-                            "Context:",
-                            |ui, w, p, ch| {
-                                let cur = if p.magnitude.context.trim().is_empty() {
-                                    "auto".to_string()
-                                } else {
-                                    p.magnitude.context.clone()
-                                };
-                                egui::ComboBox::from_id_salt("mag_ctx_combo")
-                                    .width(w)
-                                    .selected_text(&cur)
-                                    .show_ui(ui, |ui| {
-                                        for opt in ["auto", "32k", "64k", "128k"] {
-                                            if ui.selectable_label(cur == opt, opt).clicked() {
-                                                p.magnitude.context = if opt == "auto" {
-                                                    String::new()
-                                                } else {
-                                                    opt.to_string()
-                                                };
-                                                *ch = true;
-                                            }
-                                        }
-                                    });
-                            },
-                            "Drafter:",
-                            |ui, w, p, ch| {
-                                let cur = if p.magnitude.drafter.trim().is_empty() {
-                                    "auto".to_string()
-                                } else {
-                                    p.magnitude.drafter.clone()
-                                };
-                                ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("mag_drafter_combo")
-                                        .width((w * 0.48).max(76.0))
-                                        .selected_text(if cur == "auto" || cur == "none" {
-                                            cur.as_str()
-                                        } else {
-                                            "custom"
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            for opt in ["auto", "none"] {
-                                                if ui.selectable_label(cur == opt, opt).clicked() {
-                                                    p.magnitude.drafter = opt.to_string();
-                                                    *ch = true;
-                                                }
-                                            }
-                                        });
-                                    *ch |= ui
-                                        .add_sized(
-                                            [(w * 0.50).max(70.0), 22.0],
-                                            egui::TextEdit::singleline(&mut p.magnitude.drafter)
-                                                .hint_text("auto / none / ID"),
-                                        )
-                                        .changed();
-                                });
-                            },
-                        );
-
-                        let vram_hint = if auto_vram_res.is_empty() {
-                            "auto".to_string()
-                        } else {
-                            format!("auto: {auto_vram_res}")
-                        };
-                        let ram_hint = if auto_ram_res.is_empty() {
-                            "auto".to_string()
-                        } else {
-                            format!("auto: {auto_ram_res}")
-                        };
-                        draw_form_row(
-                            ui,
-                            cols,
-                            p,
-                            &mut changed,
-                            "VRAM Max:",
-                            |ui, w, p, ch| {
-                                *ch |= ui
-                                    .add_sized(
-                                        [w, 22.0],
-                                        egui::TextEdit::singleline(&mut p.magnitude.vram_max)
-                                            .hint_text("auto (uncapped, e.g. 8G)"),
-                                    )
-                                    .changed();
-                            },
-                            "VRAM Reserve:",
-                            |ui, w, p, ch| {
-                                *ch |= ui
-                                    .add_sized(
-                                        [w, 22.0],
-                                        egui::TextEdit::singleline(&mut p.magnitude.vram_reserve)
-                                            .hint_text(&vram_hint),
-                                    )
-                                    .changed();
-                            },
-                        );
-
-                        draw_form_row(
-                            ui,
-                            cols,
-                            p,
-                            &mut changed,
-                            "RAM Max:",
-                            |ui, w, p, ch| {
-                                *ch |= ui
-                                    .add_sized(
-                                        [w, 22.0],
-                                        egui::TextEdit::singleline(&mut p.magnitude.ram_max)
-                                            .hint_text("auto (uncapped, e.g. 24G)"),
-                                    )
-                                    .changed();
-                            },
-                            "RAM Reserve:",
-                            |ui, w, p, ch| {
-                                *ch |= ui
-                                    .add_sized(
-                                        [w, 22.0],
-                                        egui::TextEdit::singleline(&mut p.magnitude.ram_reserve)
-                                            .hint_text(&ram_hint),
-                                    )
-                                    .changed();
-                            },
-                        );
-
-                        draw_form_row(
-                            ui,
-                            cols,
-                            p,
-                            &mut changed,
-                            "Model ID Override:",
-                            |ui, w, p, ch| {
-                                *ch |= ui
-                                    .add_sized(
-                                        [w, 22.0],
-                                        egui::TextEdit::singleline(
-                                            &mut p.magnitude.model_id_override,
-                                        )
-                                        .hint_text("auto-discover from GGUF"),
-                                    )
-                                    .changed();
-                            },
-                            "Endpoint:",
-                            |ui, _w, _p, _ch| {
-                                ui.monospace("http://127.0.0.1:10100/inference/v1");
-                            },
-                        );
-
-                        ui.add_space(4.0);
-                        ui.colored_label(
-                            theme::ACCENT_CYAN,
-                            egui::RichText::new(
-                                "Skills load via your coding agent's skills folder (OpenCode / Claude Code / Cursor). llama-server cards below stay collapsed by default while Magnitude is active.",
-                            )
-                            .small(),
-                        );
-                    },
-                );
+                draw_magnitude_card(ui, cols, p, &mut changed, &auto_vram_res, &auto_ram_res);
                 ui.add_space(6.0);
             }
 
@@ -1504,87 +1300,7 @@ pub fn draw_editor(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             ui.add_space(6.0);
 
             // Section 5: Sampling Defaults (Collapsed by default)
-            let samp_summary = format!(
-                "temp {:.2}  |  top_p {:.2}  |  top_k {}  |  min_p {:.2}",
-                p.temp, p.top_p, p.top_k, p.min_p
-            );
-            draw_section_card(
-                ui,
-                "editor_sec_samp",
-                "Sampling Defaults",
-                &samp_summary,
-                false,
-                |ui| {
-                    draw_form_row(
-                        ui,
-                        cols,
-                        p,
-                        &mut changed,
-                        "Temperature:",
-                        |ui, w, p, ch| {
-                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
-                            *ch |= ui
-                                .add(egui::Slider::new(&mut p.temp, 0.0..=2.0).fixed_decimals(2))
-                                .changed();
-                        },
-                        "Top-P:",
-                        |ui, w, p, ch| {
-                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
-                            *ch |= ui
-                                .add(egui::Slider::new(&mut p.top_p, 0.05..=1.0).fixed_decimals(2))
-                                .changed();
-                        },
-                    );
-                    draw_form_row(
-                        ui,
-                        cols,
-                        p,
-                        &mut changed,
-                        "Top-K:",
-                        |ui, w, p, ch| {
-                            *ch |= ui
-                                .add_sized(
-                                    [w.min(110.0), 22.0],
-                                    egui::DragValue::new(&mut p.top_k).range(0..=200),
-                                )
-                                .changed();
-                        },
-                        "Min-P:",
-                        |ui, w, p, ch| {
-                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
-                            *ch |= ui
-                                .add(egui::Slider::new(&mut p.min_p, 0.0..=0.5).fixed_decimals(2))
-                                .changed();
-                        },
-                    );
-                    draw_form_row(
-                        ui,
-                        cols,
-                        p,
-                        &mut changed,
-                        "Repeat Penalty:",
-                        |ui, w, p, ch| {
-                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
-                            *ch |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.repeat_penalty, 0.9..=1.5)
-                                        .fixed_decimals(2),
-                                )
-                                .changed();
-                        },
-                        "Presence Penalty:",
-                        |ui, w, p, ch| {
-                            ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
-                            *ch |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.presence_penalty, 0.0..=1.5)
-                                        .fixed_decimals(2),
-                                )
-                                .changed();
-                        },
-                    );
-                },
-            );
+            draw_sampling_card(ui, cols, p, &mut changed);
 
             ui.add_space(6.0);
 
@@ -1631,6 +1347,279 @@ struct FormCols {
 
 /// Visual Studio 2026 framed collapsible card with a full-width clickable header bar,
 /// vector chevron, and live right-aligned summary pill.
+fn draw_magnitude_card(
+    ui: &mut egui::Ui,
+    cols: FormCols,
+    p: &mut crate::model::ServerParams,
+    changed: &mut bool,
+    auto_vram_res: &str,
+    auto_ram_res: &str,
+) {
+    let ctx_disp = if p.magnitude.context.trim().is_empty() {
+        "auto"
+    } else {
+        p.magnitude.context.trim()
+    };
+    let dr_disp = if p.magnitude.drafter.trim().is_empty() {
+        "auto"
+    } else {
+        p.magnitude.drafter.trim()
+    };
+    let mag_summary = format!(":10100  |  ctx:{ctx_disp}  |  drafter:{dr_disp}");
+    draw_section_card(
+        ui,
+        "editor_sec_magnitude",
+        "Magnitude Settings",
+        &mag_summary,
+        true,
+        |ui| {
+            draw_form_row(
+                ui,
+                cols,
+                p,
+                changed,
+                "Context:",
+                |ui, w, p, ch| {
+                    let cur = if p.magnitude.context.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        p.magnitude.context.clone()
+                    };
+                    egui::ComboBox::from_id_salt("mag_ctx_combo")
+                        .width(w)
+                        .selected_text(&cur)
+                        .show_ui(ui, |ui| {
+                            for opt in ["auto", "32k", "64k", "128k"] {
+                                if ui.selectable_label(cur == opt, opt).clicked() {
+                                    p.magnitude.context = if opt == "auto" {
+                                        String::new()
+                                    } else {
+                                        opt.to_string()
+                                    };
+                                    *ch = true;
+                                }
+                            }
+                        });
+                },
+                "Drafter:",
+                |ui, w, p, ch| {
+                    let cur = if p.magnitude.drafter.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        p.magnitude.drafter.clone()
+                    };
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("mag_drafter_combo")
+                            .width((w * 0.48).max(76.0))
+                            .selected_text(if cur == "auto" || cur == "none" {
+                                cur.as_str()
+                            } else {
+                                "custom"
+                            })
+                            .show_ui(ui, |ui| {
+                                for opt in ["auto", "none"] {
+                                    if ui.selectable_label(cur == opt, opt).clicked() {
+                                        p.magnitude.drafter = opt.to_string();
+                                        *ch = true;
+                                    }
+                                }
+                            });
+                        *ch |= ui
+                            .add_sized(
+                                [(w * 0.50).max(70.0), 22.0],
+                                egui::TextEdit::singleline(&mut p.magnitude.drafter)
+                                    .hint_text("auto / none / ID"),
+                            )
+                            .changed();
+                    });
+                },
+            );
+
+            let vram_hint = if auto_vram_res.is_empty() {
+                "auto".to_string()
+            } else {
+                format!("auto: {auto_vram_res}")
+            };
+            let ram_hint = if auto_ram_res.is_empty() {
+                "auto".to_string()
+            } else {
+                format!("auto: {auto_ram_res}")
+            };
+            draw_form_row(
+                ui,
+                cols,
+                p,
+                changed,
+                "VRAM Max:",
+                |ui, w, p, ch| {
+                    *ch |= ui
+                        .add_sized(
+                            [w, 22.0],
+                            egui::TextEdit::singleline(&mut p.magnitude.vram_max)
+                                .hint_text("auto (uncapped, e.g. 8G)"),
+                        )
+                        .changed();
+                },
+                "VRAM Reserve:",
+                |ui, w, p, ch| {
+                    *ch |= ui
+                        .add_sized(
+                            [w, 22.0],
+                            egui::TextEdit::singleline(&mut p.magnitude.vram_reserve)
+                                .hint_text(&vram_hint),
+                        )
+                        .changed();
+                },
+            );
+
+            draw_form_row(
+                ui,
+                cols,
+                p,
+                changed,
+                "RAM Max:",
+                |ui, w, p, ch| {
+                    *ch |= ui
+                        .add_sized(
+                            [w, 22.0],
+                            egui::TextEdit::singleline(&mut p.magnitude.ram_max)
+                                .hint_text("auto (uncapped, e.g. 24G)"),
+                        )
+                        .changed();
+                },
+                "RAM Reserve:",
+                |ui, w, p, ch| {
+                    *ch |= ui
+                        .add_sized(
+                            [w, 22.0],
+                            egui::TextEdit::singleline(&mut p.magnitude.ram_reserve)
+                                .hint_text(&ram_hint),
+                        )
+                        .changed();
+                },
+            );
+
+            draw_form_row(
+                ui,
+                cols,
+                p,
+                changed,
+                "Model ID Override:",
+                |ui, w, p, ch| {
+                    *ch |= ui
+                        .add_sized(
+                            [w, 22.0],
+                            egui::TextEdit::singleline(&mut p.magnitude.model_id_override)
+                                .hint_text("auto-discover from GGUF"),
+                        )
+                        .changed();
+                },
+                "Endpoint:",
+                |ui, _w, _p, _ch| {
+                    ui.monospace("http://127.0.0.1:10100/inference/v1");
+                },
+            );
+
+            ui.add_space(4.0);
+            ui.colored_label(
+                theme::ACCENT_CYAN,
+                egui::RichText::new(
+                    "Skills load via your coding agent's skills folder (OpenCode / Claude Code / Cursor). llama-server cards below stay collapsed by default while Magnitude is active.",
+                )
+                .small(),
+            );
+        },
+    );
+}
+
+fn draw_sampling_card(
+    ui: &mut egui::Ui,
+    cols: FormCols,
+    p: &mut crate::model::ServerParams,
+    changed: &mut bool,
+) {
+    let samp_summary = format!(
+        "temp {:.2}  |  top_p {:.2}  |  top_k {}  |  min_p {:.2}",
+        p.temp, p.top_p, p.top_k, p.min_p
+    );
+    draw_section_card(
+        ui,
+        "editor_sec_samp",
+        "Sampling Defaults",
+        &samp_summary,
+        false,
+        |ui| {
+            draw_form_row(
+                ui,
+                cols,
+                p,
+                changed,
+                "Temperature:",
+                |ui, w, p, ch| {
+                    ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                    *ch |= ui
+                        .add(egui::Slider::new(&mut p.temp, 0.0..=2.0).fixed_decimals(2))
+                        .changed();
+                },
+                "Top-P:",
+                |ui, w, p, ch| {
+                    ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                    *ch |= ui
+                        .add(egui::Slider::new(&mut p.top_p, 0.05..=1.0).fixed_decimals(2))
+                        .changed();
+                },
+            );
+            draw_form_row(
+                ui,
+                cols,
+                p,
+                changed,
+                "Top-K:",
+                |ui, w, p, ch| {
+                    *ch |= ui
+                        .add_sized(
+                            [w.min(110.0), 22.0],
+                            egui::DragValue::new(&mut p.top_k).range(0..=200),
+                        )
+                        .changed();
+                },
+                "Min-P:",
+                |ui, w, p, ch| {
+                    ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                    *ch |= ui
+                        .add(egui::Slider::new(&mut p.min_p, 0.0..=0.5).fixed_decimals(2))
+                        .changed();
+                },
+            );
+            draw_form_row(
+                ui,
+                cols,
+                p,
+                changed,
+                "Repeat Penalty:",
+                |ui, w, p, ch| {
+                    ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                    *ch |= ui
+                        .add(
+                            egui::Slider::new(&mut p.repeat_penalty, 0.9..=1.5).fixed_decimals(2),
+                        )
+                        .changed();
+                },
+                "Presence Penalty:",
+                |ui, w, p, ch| {
+                    ui.spacing_mut().slider_width = (w - 58.0).max(80.0);
+                    *ch |= ui
+                        .add(
+                            egui::Slider::new(&mut p.presence_penalty, 0.0..=1.5)
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                },
+            );
+        },
+    );
+}
+
 pub fn draw_section_card(
     ui: &mut egui::Ui,
     id_str: &str,

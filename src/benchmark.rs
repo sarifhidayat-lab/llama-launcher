@@ -1289,13 +1289,18 @@ pub async fn run_magnitude_benchmark_sweep(
         if idx > 0 {
             let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
         }
-        let _ = crate::magnitude::apply_memory_and_model_settings_with_host(
+        if let Err(e) = crate::magnitude::apply_memory_and_model_settings_with_host(
             &mag_exe,
             &model_id,
             &params.magnitude,
             host_spec,
         )
-        .await;
+        .await
+        {
+            emit(BenchEvent::LogLine(format!(
+                "[bench] Warning: failed to apply Magnitude settings: {e}"
+            )));
+        }
 
         let load_res = tokio::time::timeout(
             Duration::from_secs(crate::magnitude::MAGNITUDE_LOAD_TIMEOUT_SECS),

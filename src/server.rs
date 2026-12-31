@@ -511,7 +511,16 @@ impl InstanceManager {
         }
 
         if let Some(parent) = model.gguf_path.parent() {
-            let _ = crate::magnitude::ensure_folder_registered(&resolved_exe, parent).await;
+            if let Err(e) = crate::magnitude::ensure_folder_registered(&resolved_exe, parent).await
+            {
+                self.emit(ServerEvent::LogLines {
+                    port,
+                    lines: vec![format!(
+                        "[Magnitude] Warning: failed to register model folder '{}': {e}",
+                        parent.display()
+                    )],
+                });
+            }
         }
         let mag_id = match crate::magnitude::resolve_magnitude_model_id(
             &resolved_exe,
@@ -537,13 +546,21 @@ impl InstanceManager {
                 .unwrap_or(0),
             ram_mib: ram.map(|r| r.total_mib).unwrap_or(0),
         };
-        let _ = crate::magnitude::apply_memory_and_model_settings_with_host(
+        if let Err(e) = crate::magnitude::apply_memory_and_model_settings_with_host(
             &resolved_exe,
             &mag_id,
             &profile.params.magnitude,
             host_spec,
         )
-        .await;
+        .await
+        {
+            self.emit(ServerEvent::LogLines {
+                port,
+                lines: vec![format!(
+                    "[Magnitude] Warning: failed to apply memory/model settings: {e}"
+                )],
+            });
+        }
 
         let storage_kind = crate::hardware::detect_storage_kind(&model.gguf_path);
         if storage_kind.is_slow() {

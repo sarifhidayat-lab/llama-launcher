@@ -65,15 +65,17 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             .unwrap_or(0),
         ram_mib: app.ram.as_ref().map(|r| r.total_mib).unwrap_or(0),
     };
-    let resolved_rt = crate::magnitude::resolve_runtime_backend(
-        base_params.runtime,
-        base_params.server_mode,
-        gguf_meta.as_ref(),
-        &model_name,
-        app.config.models[model_idx].size_bytes,
-        host_spec,
-        &app.mag_caps,
-    );
+    let resolved_rt = app
+        .config
+        .models
+        .get(model_idx)
+        .and_then(|m| m.active_profile().map(|p| (m.clone(), p.clone())))
+        .map(|(m, p)| app.resolve_profile_runtime(&m, &p))
+        .unwrap_or(crate::magnitude::ResolvedRuntime {
+            backend: crate::model::RuntimeBackend::LlamaServer,
+            reason: String::new(),
+            suggest_install_magnitude: false,
+        });
     let is_mag_bench = resolved_rt.backend == crate::model::RuntimeBackend::Magnitude;
 
     theme::glass_card().show(ui, |ui| {
