@@ -688,6 +688,43 @@ pub async fn stop_model(exe: &Path, model_id: Option<&str>) -> Result<(), String
     res.map(|_| ())
 }
 
+/// Clear global Magnitude VRAM/RAM reserve limits so GPU memory is unreserved after stopping/exiting.
+pub async fn reset_memory_settings(exe: &Path) {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(["memory", "reset"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+}
+
+/// Synchronous version of `reset_memory_settings` for blocking stop/exit paths.
+pub fn reset_memory_settings_sync(exe: &Path) {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["memory", "reset"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn().map(|mut c| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if matches!(c.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+    });
+}
+
 pub async fn query_live_placement(
     exe: &Path,
     model_id: Option<&str>,

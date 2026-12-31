@@ -629,7 +629,7 @@ impl InstanceManager {
                 .take()
                 .or_else(|| crate::magnitude::detect_magnitude_binary(None));
             if let Some(exe) = exe_opt {
-                let mut cmd = tokio::process::Command::new(exe);
+                let mut cmd = tokio::process::Command::new(&exe);
                 cmd.args(["models", "stop"]);
                 if let Some(ref id) = handle.record.magnitude_model_id {
                     cmd.arg(id);
@@ -637,7 +637,10 @@ impl InstanceManager {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
+                #[cfg(windows)]
+                cmd.creation_flags(CREATE_NO_WINDOW);
                 let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+                crate::magnitude::reset_memory_settings(&exe).await;
             }
         }
         if let Some(mut child) = handle.child.take() {
@@ -659,12 +662,15 @@ impl InstanceManager {
             }
             #[cfg(not(unix))]
             {
-                let _ = pid;
-                let _ = child.kill();
+                if handle.record.backend == RuntimeBackend::Magnitude {
+                    terminate_process_tree(pid);
+                } else {
+                    let _ = child.kill();
+                }
                 let _ = child.wait();
             }
         } else {
-            terminate_pid(handle.record.pid);
+            terminate_process_tree(handle.record.pid);
         }
         self.persist_registry();
         self.emit(ServerEvent::Removed {
@@ -679,14 +685,14 @@ impl InstanceManager {
             return Ok(());
         };
         handle.cancel.cancel();
-        // Always unload model & stop launcher-owned magnitude serve to reclaim 100% of VRAM
+        // Always unload model, clear GPU/RAM reserve, & stop full magnitude process tree to reclaim 100% of VRAM
         if handle.record.backend == RuntimeBackend::Magnitude {
             let exe_opt = handle
                 .mag_exe
                 .take()
                 .or_else(|| crate::magnitude::detect_magnitude_binary(None));
             if let Some(exe) = exe_opt {
-                let mut cmd = std::process::Command::new(exe);
+                let mut cmd = std::process::Command::new(&exe);
                 cmd.args(["models", "stop"]);
                 if let Some(ref id) = handle.record.magnitude_model_id {
                     cmd.arg(id);
@@ -694,6 +700,11 @@ impl InstanceManager {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
                 let _ = cmd.spawn().map(|mut c| {
                     let deadline = std::time::Instant::now() + Duration::from_secs(5);
                     while std::time::Instant::now() < deadline {
@@ -705,6 +716,7 @@ impl InstanceManager {
                     let _ = c.kill();
                     let _ = c.wait();
                 });
+                crate::magnitude::reset_memory_settings_sync(&exe);
             }
         }
         if let Some(mut child) = handle.child.take() {
@@ -726,12 +738,15 @@ impl InstanceManager {
             }
             #[cfg(not(unix))]
             {
-                let _ = pid;
-                let _ = child.kill();
+                if handle.record.backend == RuntimeBackend::Magnitude {
+                    terminate_process_tree(pid);
+                } else {
+                    let _ = child.kill();
+                }
                 let _ = child.wait();
             }
         } else if handle.record.backend == RuntimeBackend::Magnitude {
-            terminate_pid(handle.record.pid);
+            terminate_process_tree(handle.record.pid);
         } else if is_llama_server_pid(handle.record.pid) {
             terminate_pid(handle.record.pid);
         }
@@ -1070,6 +1085,30 @@ pub fn is_llama_server_pid(pid: u32) -> bool {
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn is_llama_server_pid(_pid: u32) -> bool {
     false
+}
+
+/// Terminate a process and all of its child processes (critical on Windows so
+/// child engine binaries like `magnitude-service.exe` release GPU VRAM).
+pub fn terminate_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let ok = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            terminate_pid(pid);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        terminate_pid(pid);
+    }
 }
 
 #[cfg(windows)]

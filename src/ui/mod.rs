@@ -85,7 +85,9 @@ pub enum AppCommand {
     RefreshMagnitude {
         mag_override: Option<PathBuf>,
     },
-    ShutdownManaged,
+    ShutdownManaged {
+        done: Option<oneshot::Sender<()>>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -939,8 +941,18 @@ impl eframe::App for LlamaLauncherApp {
             }
         }
         self.persist_hf_downloads();
-        self.send_cmd(AppCommand::ShutdownManaged);
-        std::thread::sleep(Duration::from_millis(150));
+        let (done_tx, mut done_rx) = oneshot::channel();
+        self.send_cmd(AppCommand::ShutdownManaged {
+            done: Some(done_tx),
+        });
+        // Wait up to 6s for managed servers & GPU VRAM reserves to clean up cleanly on exit.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if done_rx.try_recv().is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 

@@ -220,8 +220,11 @@ fn main() -> eframe::Result<()> {
                                         ctx.request_repaint();
                                     });
                                 }
-                                AppCommand::ShutdownManaged => {
+                                AppCommand::ShutdownManaged { done } => {
                                     mgr.shutdown_managed_only();
+                                    if let Some(tx) = done {
+                                        let _ = tx.send(());
+                                    }
                                     break;
                                 }
                             }

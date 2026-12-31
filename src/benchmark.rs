@@ -1286,6 +1286,10 @@ pub async fn run_magnitude_benchmark_sweep(
     for (idx, (label, params)) in configs.into_iter().enumerate() {
         if cancel.is_cancelled() {
             let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
+            crate::magnitude::reset_memory_settings(&mag_exe).await;
+            if let Some(pid) = child.id() {
+                crate::server::terminate_process_tree(pid);
+            }
             let _ = child.kill().await;
             emit(BenchEvent::Finished { cancelled: true });
             return;
@@ -1380,6 +1384,10 @@ pub async fn run_magnitude_benchmark_sweep(
                 while let Some(chunk_res) = stream.next().await {
                     if cancel.is_cancelled() {
                         let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
+                        crate::magnitude::reset_memory_settings(&mag_exe).await;
+                        if let Some(pid) = child.id() {
+                            crate::server::terminate_process_tree(pid);
+                        }
                         let _ = child.kill().await;
                         emit(BenchEvent::Finished { cancelled: true });
                         return;
@@ -1501,7 +1509,11 @@ pub async fn run_magnitude_benchmark_sweep(
         emit(BenchEvent::RowFinished(res));
     }
 
-    // Tear down Magnitude daemon cleanly before optional llama-server baseline rows
+    // Tear down Magnitude daemon cleanly and reset GPU/RAM reserves before optional llama-server baseline rows
+    crate::magnitude::reset_memory_settings(&mag_exe).await;
+    if let Some(pid) = child.id() {
+        crate::server::terminate_process_tree(pid);
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
 
