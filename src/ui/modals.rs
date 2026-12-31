@@ -119,43 +119,59 @@ impl LlamaLauncherApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(560.0)
+            .default_width(720.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 if let Some(ref report) = self.prerun_report {
-                    for item in &report.items {
-                        let (icon, col) = match item.status {
-                            crate::readiness::ReadinessStatus::Ready => ("OK", theme::ACCENT_GREEN),
-                            crate::readiness::ReadinessStatus::OptionalMissing => ("OPT", theme::ACCENT_AMBER),
-                            crate::readiness::ReadinessStatus::Blocking => ("REQ", theme::ACCENT_RED),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.colored_label(col, egui::RichText::new(format!("[{icon}]")).strong());
-                            ui.weak(format!("[{}]", item.category));
-                            ui.strong(item.label);
-                            ui.weak(format!("— {}", item.detail));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                match item.action {
-                                    crate::readiness::ReadinessAction::DownloadLlamaCpp => {
-                                        if ui.small_button("Download...").clicked() {
-                                            check_llama = true;
-                                        }
+                    egui::Grid::new("prerun_readiness_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            for item in &report.items {
+                                let (icon, col) = match item.status {
+                                    crate::readiness::ReadinessStatus::Ready => {
+                                        ("OK", theme::ACCENT_GREEN)
                                     }
-                                    crate::readiness::ReadinessAction::DownloadMagnitude => {
-                                        if ui.small_button("Install CLI...").clicked() {
-                                            install_mag = true;
-                                        }
+                                    crate::readiness::ReadinessStatus::OptionalMissing => {
+                                        ("OPT", theme::ACCENT_AMBER)
                                     }
-                                    crate::readiness::ReadinessAction::OpenSettings => {
-                                        if ui.small_button("Settings...").clicked() {
-                                            check_llama = true;
-                                        }
+                                    crate::readiness::ReadinessStatus::Blocking => {
+                                        ("REQ", theme::ACCENT_RED)
                                     }
-                                    _ => {}
-                                }
-                            });
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(
+                                        col,
+                                        egui::RichText::new(format!("[{icon}]")).strong(),
+                                    );
+                                    ui.weak(format!("[{}]", item.category));
+                                    ui.strong(item.label);
+                                    ui.weak(format!("— {}", item.detail));
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| match item.action {
+                                        crate::readiness::ReadinessAction::DownloadLlamaCpp => {
+                                            if ui.small_button("Download...").clicked() {
+                                                check_llama = true;
+                                            }
+                                        }
+                                        crate::readiness::ReadinessAction::DownloadMagnitude => {
+                                            if ui.small_button("Install CLI...").clicked() {
+                                                install_mag = true;
+                                            }
+                                        }
+                                        crate::readiness::ReadinessAction::OpenSettings => {
+                                            if ui.small_button("Settings...").clicked() {
+                                                check_llama = true;
+                                            }
+                                        }
+                                        _ => {}
+                                    },
+                                );
+                                ui.end_row();
+                            }
                         });
-                    }
                 } else {
                     ui.weak("Evaluating environment...");
                 }

@@ -151,7 +151,22 @@ fn draw_search_toolbar(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                     app.hf_ui.fit_filter = if selected { HfFitFilter::All } else { ff };
                 }
             }
+        });
 
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            // Host Spec summary pill
+            let host_str = format_host_spec_summary(host, app.cpu_topology.physical_cores as usize);
+            ui.colored_label(theme::ACCENT_CYAN, format!("Host: {host_str}"));
+            ui.separator();
+            ui.weak(format!(
+                "Download folder: {}",
+                app.config.models_dir.display()
+            ));
+            if app.effective_hf_token().is_some() {
+                ui.separator();
+                ui.colored_label(theme::ACCENT_GREEN, "HF Token Active");
+            }
             // Right-aligned parallel connections selector
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let prev_conn = app.config.hf_parallel_connections;
@@ -172,22 +187,6 @@ fn draw_search_toolbar(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                 }
                 ui.weak("Connections:");
             });
-        });
-
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            // Host Spec summary pill
-            let host_str = format_host_spec_summary(host, app.cpu_topology.physical_cores as usize);
-            ui.colored_label(theme::ACCENT_CYAN, format!("Host: {host_str}"));
-            ui.separator();
-            ui.weak(format!(
-                "Download folder: {}",
-                app.config.models_dir.display()
-            ));
-            if app.effective_hf_token().is_some() {
-                ui.separator();
-                ui.colored_label(theme::ACCENT_GREEN, "HF Token Active");
-            }
         });
     });
 
