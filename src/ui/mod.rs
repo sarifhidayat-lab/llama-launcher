@@ -1,8 +1,10 @@
 mod actions;
 mod connect_drawer;
+mod downloads_panel;
 mod events;
 mod modals;
 mod monitor_view;
+mod notifications;
 mod settings_view;
 mod top_bar;
 mod workspace;
@@ -128,7 +130,12 @@ pub enum AsyncUiEvent {
     LlamaRelease(Result<LlamaReleaseInfo, String>),
     HfCatalog(Result<Vec<HfModelSummary>, String>),
     HfFiles(Result<Vec<HfGgufItem>, String>),
-    HfReadme(Result<String, String>),
+    HfReadme(Result<hf::HfReadmeDoc, String>),
+    HfReadmeImage {
+        repo_id: String,
+        url: String,
+        result: Result<hf::DecodedReadmeImage, String>,
+    },
     OnlineSkills(Result<Vec<OnlineSkillItem>, String>),
     RemoteSkills(Result<Vec<SkillEntry>, String>),
     SkillCheck(SkillVerificationReport),
@@ -145,6 +152,12 @@ pub struct HfJobUiState {
     pub cancel: Option<CancellationToken>,
 }
 
+pub enum ReadmeImageState {
+    Loading,
+    Ready(egui::TextureHandle, [usize; 2]),
+    Failed,
+}
+
 pub struct HfCatalogState {
     pub search_query: String,
     pub sort_mode: HfSortMode,
@@ -157,8 +170,10 @@ pub struct HfCatalogState {
     pub selected_quant_idx: usize,
     pub repo_files: Option<Result<Vec<HfGgufItem>, String>>,
     pub fetching_files: bool,
-    pub repo_readme: Option<Result<String, String>>,
+    pub repo_readme: Option<Result<hf::HfReadmeDoc, String>>,
     pub fetching_readme: bool,
+    pub readme_images: HashMap<String, ReadmeImageState>,
+    pub readme_show_full: bool,
     pub files_modal_open: bool,
     pub include_mmproj: bool,
     pub jobs: Vec<HfJobUiState>,
@@ -186,14 +201,6 @@ pub struct SkillCatalogState {
     pub check_running: bool,
     pub check_port: Option<u16>,
     pub check_report: Option<SkillVerificationReport>,
-}
-
-pub struct ActiveDownload {
-    pub label: String,
-    pub status: String,
-    pub downloaded: u64,
-    pub total: u64,
-    pub cancel: CancellationToken,
 }
 
 pub struct UiInstance {
@@ -314,11 +321,15 @@ pub struct LlamaLauncherApp {
     pub monitor_pid_atomic: Arc<std::sync::atomic::AtomicU32>,
     pub monitor_mag_target: Arc<std::sync::Mutex<Option<(PathBuf, Option<String>, u64)>>>,
 
-    // llama-server release downloader state
+    // Centralized Download Manager & Notification Center state
     pub latest_release: Option<Result<LlamaReleaseInfo, String>>,
     pub checking_release: bool,
     pub selected_asset_idx: usize,
-    pub active_download: Option<ActiveDownload>,
+    pub binary_downloads: Vec<downloads_panel::BinaryDownloadJob>,
+    pub next_binary_dl_id: u64,
+    pub downloads_drawer_open: bool,
+    pub downloads_filter: downloads_panel::DownloadFilter,
+    pub notifications: notifications::NotificationCenterState,
 
     // Hugging Face catalog & parallel resumable downloader state
     pub hf_ui: HfCatalogState,
@@ -490,7 +501,11 @@ impl LlamaLauncherApp {
             latest_release: None,
             checking_release: false,
             selected_asset_idx: 0,
-            active_download: None,
+            binary_downloads: Vec::new(),
+            next_binary_dl_id: 1,
+            downloads_drawer_open: false,
+            downloads_filter: downloads_panel::DownloadFilter::All,
+            notifications: notifications::NotificationCenterState::default(),
             hf_ui: HfCatalogState {
                 search_query: String::new(),
                 sort_mode: HfSortMode::Trending,
@@ -505,6 +520,8 @@ impl LlamaLauncherApp {
                 fetching_files: false,
                 repo_readme: None,
                 fetching_readme: false,
+                readme_images: HashMap::new(),
+                readme_show_full: false,
                 files_modal_open: false,
                 include_mmproj: true,
                 jobs: persisted_jobs,
@@ -610,8 +627,118 @@ impl LlamaLauncherApp {
     }
 
 
+    pub fn notify(
+        &mut self,
+        level: notifications::NotificationLevel,
+        category: notifications::NotificationCategory,
+        msg: impl Into<String>,
+    ) {
+        let s = msg.into();
+        self.notifications.push(level, category, s.clone());
+        self.toast = Some((s, Instant::now()));
+    }
+
     pub fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        let s = msg.into();
+        let (level, category) = notifications::infer_notification_meta(&s);
+        self.notify(level, category, s);
+    }
+
+    pub fn open_downloads_drawer(&mut self) {
+        self.notifications.drawer_open = false;
+        self.connect_drawer_open = false;
+        self.skills_ui.check_drawer_open = false;
+        self.downloads_drawer_open = true;
+    }
+
+    pub fn toggle_downloads_drawer(&mut self) {
+        if self.downloads_drawer_open {
+            self.downloads_drawer_open = false;
+        } else {
+            self.open_downloads_drawer();
+        }
+    }
+
+    pub fn open_notifications_drawer(&mut self) {
+        self.downloads_drawer_open = false;
+        self.connect_drawer_open = false;
+        self.skills_ui.check_drawer_open = false;
+        self.notifications.drawer_open = true;
+    }
+
+    pub fn toggle_notifications_drawer(&mut self) {
+        if self.notifications.drawer_open {
+            self.notifications.drawer_open = false;
+        } else {
+            self.open_notifications_drawer();
+        }
+    }
+
+    pub fn has_active_binary_download_of(
+        &self,
+        kind: downloads_panel::BinaryDownloadKind,
+    ) -> bool {
+        self.binary_downloads
+            .iter()
+            .any(|b| b.kind == kind && b.status.is_active())
+    }
+
+    pub fn active_download_count(&self) -> usize {
+        let bin_active = self
+            .binary_downloads
+            .iter()
+            .filter(|b| b.status.is_active())
+            .count();
+        let hf_active = self
+            .hf_ui
+            .jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.record.status,
+                    DownloadJobStatus::Downloading | DownloadJobStatus::Queued
+                )
+            })
+            .count();
+        bin_active + hf_active
+    }
+
+    pub fn aggregate_download_speed_bps(&self) -> f64 {
+        let bin_bps: f64 = self
+            .binary_downloads
+            .iter()
+            .filter(|b| matches!(b.status, downloads_panel::BinaryDownloadStatus::Downloading))
+            .map(|b| b.speed_bps)
+            .sum();
+        let hf_bps: f64 = self
+            .hf_ui
+            .jobs
+            .iter()
+            .filter(|j| matches!(j.record.status, DownloadJobStatus::Downloading))
+            .map(|j| j.speed_bps)
+            .sum();
+        bin_bps + hf_bps
+    }
+
+    pub fn aggregate_active_download_progress(&self) -> (u64, u64) {
+        let mut dl: u64 = 0;
+        let mut tot: u64 = 0;
+        for b in &self.binary_downloads {
+            if b.status.is_active() {
+                dl = dl.saturating_add(b.downloaded);
+                tot = tot.saturating_add(b.total);
+            }
+        }
+        for j in &self.hf_ui.jobs {
+            if matches!(
+                j.record.status,
+                DownloadJobStatus::Downloading | DownloadJobStatus::Queued
+            ) {
+                dl = dl.saturating_add(j.record.downloaded_bytes);
+                tot = tot.saturating_add(j.record.total_bytes);
+            }
+        }
+        (dl, tot)
     }
 
     pub fn effective_hf_token(&self) -> Option<String> {
@@ -741,12 +868,18 @@ impl eframe::App for LlamaLauncherApp {
             self.draw_models_dock_workspace(ctx);
         }
 
-        // Global right-edge Skill Loaded Checker drawer (accessible from both Skills & Output Console)
+        // Global right-edge drawers (accessible from all workspace views)
         if self.skills_ui.check_drawer_open {
             skills_view::draw_skill_check_drawer(self, ctx);
         }
         if self.connect_drawer_open {
             self.draw_connect_client_drawer(ctx);
+        }
+        if self.downloads_drawer_open {
+            self.draw_downloads_manager_drawer(ctx);
+        }
+        if self.notifications.drawer_open {
+            self.draw_notification_center_drawer(ctx);
         }
 
         // Hover overlay when dragging files over the window
@@ -789,8 +922,10 @@ impl eframe::App for LlamaLauncherApp {
         if let Some(tok) = self.quick_test_cancel.take() {
             tok.cancel();
         }
-        if let Some(dl) = &self.active_download {
-            dl.cancel.cancel();
+        for dl in &mut self.binary_downloads {
+            if let Some(tok) = dl.cancel.take() {
+                tok.cancel();
+            }
         }
         for job in &mut self.hf_ui.jobs {
             if let Some(tok) = job.cancel.take() {

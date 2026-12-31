@@ -700,6 +700,12 @@ pub struct BenchmarkMetrics {
     pub predicted_n: u32,
     #[serde(default)]
     pub vram_spill_suspected: bool,
+    #[serde(default)]
+    pub placement_vram_mib: Option<u64>,
+    #[serde(default)]
+    pub placement_ram_mib: Option<u64>,
+    #[serde(default)]
+    pub placement_ssd_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

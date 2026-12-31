@@ -570,6 +570,9 @@ async fn run_single_llama_bench(
                 prompt_n: 512,
                 predicted_n: 128,
                 vram_spill_suspected: false,
+                placement_vram_mib: None,
+                placement_ram_mib: None,
+                placement_ssd_mib: None,
             };
             BenchmarkRunResult {
                 label: label.to_string(),
@@ -979,6 +982,9 @@ async fn run_single_candidate(
                         prompt_n,
                         predicted_n,
                         vram_spill_suspected,
+                        placement_vram_mib: None,
+                        placement_ram_mib: None,
+                        placement_ssd_mib: None,
                     }),
                     score: 0.0,
                     stderr_tail,
@@ -1273,6 +1279,10 @@ pub async fn run_magnitude_benchmark_sweep(
         crate::magnitude::MAGNITUDE_PORT
     );
 
+    let model_total_mib = std::fs::metadata(&model_path)
+        .map(|m| m.len() / (1024 * 1024))
+        .unwrap_or(0);
+
     for (idx, (label, params)) in configs.into_iter().enumerate() {
         if cancel.is_cancelled() {
             let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
@@ -1329,6 +1339,21 @@ pub async fn run_magnitude_benchmark_sweep(
             "stream": false
         });
         let _ = http.post(&url).json(&warmup_body).send().await;
+
+        // Sample post-load GPU VRAM and Magnitude VRAM/RAM/SSD tensor placement
+        let gpu_before = hardware::query_gpu_vram().await;
+        let placement = crate::magnitude::query_live_placement(
+            &mag_exe,
+            Some(&model_id),
+            model_total_mib,
+        )
+        .await;
+        if let Some(ref p) = placement {
+            emit(BenchEvent::LogLine(format!(
+                "[bench] {label} placement: VRAM {} MiB | RAM {} MiB | SSD {} MiB",
+                p.vram_mib, p.ram_mib, p.ssd_mib
+            )));
+        }
 
         let prompt = build_coding_prompt_with_nonce(grid.prompt_target_k, idx + 1);
         let body = json!({
@@ -1410,6 +1435,18 @@ pub async fn run_magnitude_benchmark_sweep(
         }
 
         let total_ms = req_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Sample peak GPU VRAM while model is still loaded, then unload cleanly
+        let gpu_after = hardware::query_gpu_vram().await;
+        let (vram_used, vram_free, has_gpu_sample) = match (gpu_before, gpu_after) {
+            (Some(a), Some(b)) => (a.used_mib.max(b.used_mib), a.free_mib.min(b.free_mib), true),
+            (Some(g), None) | (None, Some(g)) => (g.used_mib, g.free_mib, true),
+            (None, None) => (
+                placement.as_ref().map(|p| p.vram_mib as u32).unwrap_or(0),
+                MIN_SAFE_FREE_VRAM_MIB + 512,
+                false,
+            ),
+        };
         let _ = crate::magnitude::stop_model(&mag_exe, Some(&model_id)).await;
 
         let res = if let Some(err) = run_err {
@@ -1431,22 +1468,30 @@ pub async fn run_magnitude_benchmark_sweep(
             let first_ms = ttft_ms.unwrap_or(total_ms);
             let (ttft_final, pp_tps, tg_tps) =
                 compute_streaming_metrics(first_ms, total_ms, prompt_n, predicted_n);
+            let status = if has_gpu_sample && vram_free < MIN_SAFE_FREE_VRAM_MIB {
+                BenchmarkRunStatus::LowVramHeadroom
+            } else {
+                BenchmarkRunStatus::Ok
+            };
             BenchmarkRunResult {
                 label,
                 params,
-                status: BenchmarkRunStatus::Ok,
+                status,
                 metrics: Some(BenchmarkMetrics {
                     pp_tps,
                     tg_tps,
                     ttft_ms: ttft_final,
-                    vram_used_mib: 0,
-                    vram_free_mib: MIN_SAFE_FREE_VRAM_MIB + 512,
+                    vram_used_mib: vram_used,
+                    vram_free_mib: vram_free,
                     draft_acc_pct: 0.0,
                     wall_s: total_ms / 1000.0,
                     timestamp: Utc::now().format("%Y-%m-%d %H:%M").to_string(),
                     prompt_n: prompt_n as u32,
                     predicted_n: predicted_n as u32,
                     vram_spill_suspected: false,
+                    placement_vram_mib: placement.as_ref().map(|p| p.vram_mib),
+                    placement_ram_mib: placement.as_ref().map(|p| p.ram_mib),
+                    placement_ssd_mib: placement.as_ref().map(|p| p.ssd_mib),
                 }),
                 score: 0.0,
                 stderr_tail: None,
@@ -1558,6 +1603,9 @@ mod tests {
                 prompt_n: 2048,
                 predicted_n: 256,
                 vram_spill_suspected: false,
+                placement_vram_mib: None,
+                placement_ram_mib: None,
+                placement_ssd_mib: None,
             }),
             score: 0.0,
             stderr_tail: None,

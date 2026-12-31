@@ -433,7 +433,35 @@ pub fn draw_benchmark_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
                         }
 
                         if let Some(m) = &row.metrics {
-                            ui.label(format!("{} ({} MiB)", m.vram_used_mib, m.vram_free_mib));
+                            let mut vram_txt =
+                                format!("{} ({} MiB)", m.vram_used_mib, m.vram_free_mib);
+                            let mut vram_hover = None;
+                            if let (Some(pv), Some(pr), Some(ps)) = (
+                                m.placement_vram_mib,
+                                m.placement_ram_mib,
+                                m.placement_ssd_mib,
+                            ) {
+                                if pr > 0 || ps > 0 {
+                                    vram_txt.push_str(&format!(
+                                        " [R:{:.1}G S:{:.1}G]",
+                                        pr as f64 / 1024.0,
+                                        ps as f64 / 1024.0
+                                    ));
+                                }
+                                vram_hover = Some(format!(
+                                    "Magnitude Placement:\nVRAM: {} MiB ({:.2} GiB)\nRAM:  {} MiB ({:.2} GiB)\nSSD:  {} MiB ({:.2} GiB)",
+                                    pv,
+                                    pv as f64 / 1024.0,
+                                    pr,
+                                    pr as f64 / 1024.0,
+                                    ps,
+                                    ps as f64 / 1024.0
+                                ));
+                            }
+                            let vram_resp = ui.label(vram_txt);
+                            if let Some(h) = vram_hover {
+                                vram_resp.on_hover_text(h);
+                            }
                             ui.label(format!("{:.0}", m.pp_tps));
                             ui.label(format!("{:.2}s", m.ttft_ms / 1000.0));
                             ui.label(egui::RichText::new(format!("{:.1}", m.tg_tps)).strong());

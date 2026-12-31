@@ -510,6 +510,7 @@ fn infer_arch_and_capabilities(
 }
 
 /// Strip YAML frontmatter, HTML comments/tags, and decode common HTML entities from a HF README.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn strip_readme_frontmatter(raw: &str) -> String {
     let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
     let body = if let Some(rest) = trimmed.strip_prefix("---") {
@@ -535,6 +536,7 @@ pub fn strip_readme_frontmatter(raw: &str) -> String {
 }
 
 /// Strip HTML tags/comments while preserving fenced code blocks and decoding basic HTML entities.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn strip_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_code_fence = false;
@@ -706,8 +708,593 @@ fn is_structural_nav_bar(trimmed: &str, prev_was_nav: bool) -> bool {
     false
 }
 
-/// Fetch README.md for a Hugging Face model repository.
-pub async fn fetch_hf_readme(repo_id: &str, token: Option<&str>) -> Result<String, String> {
+/// Structured YAML frontmatter metadata extracted from a Hugging Face model card.
+#[derive(Debug, Clone, Default)]
+pub struct HfReadmeMeta {
+    pub license: Option<String>,
+    pub license_link: Option<String>,
+    pub pipeline_tag: Option<String>,
+    pub library_name: Option<String>,
+    pub languages: Vec<String>,
+    pub tags: Vec<String>,
+    pub datasets: Vec<String>,
+}
+
+/// Native representation of a `shields.io` badge extracted from a model card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HfReadmeBadge {
+    pub label: String,
+    pub message: String,
+    pub color_hex: Option<String>,
+    pub link_url: Option<String>,
+}
+
+/// Parsed Hugging Face model card ready for lightweight native egui rendering.
+#[derive(Debug, Clone)]
+pub struct HfReadmeDoc {
+    pub repo_id: String,
+    pub meta: HfReadmeMeta,
+    pub badges: Vec<HfReadmeBadge>,
+    pub markdown: String,
+    pub image_urls: Vec<String>,
+}
+
+/// Decoded RGBA image ready to upload to an egui TextureHandle.
+#[derive(Debug, Clone)]
+pub struct DecodedReadmeImage {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+const MAX_README_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_README_IMAGE_WIDTH: u32 = 880;
+const MAX_README_IMAGES_PER_DOC: usize = 6;
+
+fn parse_yaml_frontmatter(yaml: &str) -> HfReadmeMeta {
+    let mut meta = HfReadmeMeta::default();
+    let mut current_list_key: Option<&str> = None;
+
+    for raw_line in yaml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            let val = item.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !val.is_empty() {
+                match current_list_key {
+                    Some("language") => meta.languages.push(val),
+                    Some("tags") => meta.tags.push(val),
+                    Some("datasets") => meta.datasets.push(val),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if let Some((k_raw, v_raw)) = trimmed.split_once(':') {
+            let key = k_raw.trim().to_ascii_lowercase();
+            let val = v_raw.trim().trim_matches('"').trim_matches('\'');
+            current_list_key = None;
+
+            match key.as_str() {
+                "license_name" if !val.is_empty() => meta.license = Some(val.to_string()),
+                "license" if !val.is_empty() && meta.license.is_none() && val != "other" => {
+                    meta.license = Some(val.to_string());
+                }
+                "license_link" if !val.is_empty() => meta.license_link = Some(val.to_string()),
+                "pipeline_tag" if !val.is_empty() => meta.pipeline_tag = Some(val.to_string()),
+                "library_name" if !val.is_empty() => meta.library_name = Some(val.to_string()),
+                "language" => {
+                    if val.is_empty() {
+                        current_list_key = Some("language");
+                    } else if val.starts_with('[') && val.ends_with(']') {
+                        for item in val[1..val.len() - 1].split(',') {
+                            let s = item.trim().trim_matches('"').trim_matches('\'');
+                            if !s.is_empty() {
+                                meta.languages.push(s.to_string());
+                            }
+                        }
+                    } else {
+                        meta.languages.push(val.to_string());
+                    }
+                }
+                "tags" => {
+                    if val.is_empty() {
+                        current_list_key = Some("tags");
+                    } else if val.starts_with('[') && val.ends_with(']') {
+                        for item in val[1..val.len() - 1].split(',') {
+                            let s = item.trim().trim_matches('"').trim_matches('\'');
+                            if !s.is_empty() {
+                                meta.tags.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                "datasets" => {
+                    if val.is_empty() {
+                        current_list_key = Some("datasets");
+                    } else if val.starts_with('[') && val.ends_with(']') {
+                        for item in val[1..val.len() - 1].split(',') {
+                            let s = item.trim().trim_matches('"').trim_matches('\'');
+                            if !s.is_empty() {
+                                meta.datasets.push(s.to_string());
+                            }
+                        }
+                    } else {
+                        meta.datasets.push(val.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    meta
+}
+
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Parse a `https://img.shields.io/badge/<label>-<message>-<color>` URL into a native badge.
+pub fn parse_shields_badge(img_url: &str, link_url: Option<String>) -> Option<HfReadmeBadge> {
+    let low = img_url.to_ascii_lowercase();
+    let idx = low.find("img.shields.io/badge/")?;
+    let after = &img_url[idx + "img.shields.io/badge/".len()..];
+    let (path_part, query_part) = after.split_once('?').unwrap_or((after, ""));
+
+    // Extract optional ?color=HEX query parameter
+    let mut query_color: Option<String> = None;
+    for pair in query_part.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case("color") && !v.is_empty() {
+                query_color = Some(percent_decode_simple(v).trim_start_matches('#').to_string());
+            }
+        }
+    }
+
+    // Shields.io escapes literal '-' as '--' and '_' as '__' (single '_' = space)
+    let decoded = percent_decode_simple(path_part);
+    let sentinel = "\x01";
+    let escaped = decoded.replace("--", sentinel);
+    let parts: Vec<&str> = escaped.split('-').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+
+    let clean_tok = |s: &str| {
+        let restored = s.replace(sentinel, "-").replace('_', " ");
+        strip_unsupported_emojis(&restored).trim().to_string()
+    };
+
+    let (label, message, color_hex) = if parts.len() >= 3 {
+        let col = parts[parts.len() - 1].replace(sentinel, "-");
+        let msg = clean_tok(&parts[1..parts.len() - 1].join("-"));
+        let lbl = clean_tok(parts[0]);
+        (lbl, msg, query_color.or(Some(col)))
+    } else {
+        (clean_tok(parts[0]), clean_tok(parts[1]), query_color)
+    };
+
+    if label.is_empty() && message.is_empty() {
+        return None;
+    }
+    Some(HfReadmeBadge {
+        label,
+        message,
+        color_hex,
+        link_url,
+    })
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let low = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let pos = low.find(&needle)?;
+    let rest = tag[pos + needle.len()..].trim_start();
+    let mut chars = rest.chars();
+    let quote = chars.next()?;
+    if quote == '"' || quote == '\'' {
+        let inner = &rest[1..];
+        let end = inner.find(quote)?;
+        Some(decode_html_entities(inner[..end].trim()))
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        Some(decode_html_entities(rest[..end].trim()))
+    }
+}
+
+fn parse_html_px(tag: &str, attr_name: &str) -> Option<u32> {
+    let raw = extract_html_attr(tag, attr_name)?;
+    let trimmed = raw.trim().trim_end_matches("px").trim();
+    if trimmed.ends_with('%') {
+        return None;
+    }
+    trimmed.parse::<u32>().ok().filter(|&v| v > 0)
+}
+
+fn format_img_directive(
+    url: &str,
+    alt: &str,
+    w: Option<u32>,
+    h: Option<u32>,
+    link: Option<&str>,
+) -> String {
+    let clean_alt = strip_unsupported_emojis(alt).replace('|', " ");
+    let w_s = w.map(|v| v.to_string()).unwrap_or_default();
+    let h_s = h.map(|v| v.to_string()).unwrap_or_default();
+    let l_s = link.unwrap_or("").trim();
+    format!(":::img {url}|{}|{w_s}|{h_s}|{l_s}", clean_alt.trim())
+}
+/// Resolve a relative HF README asset URL to `https://huggingface.co/{repo}/resolve/main/{path}`.
+pub fn resolve_hf_asset_url(repo_id: &str, raw_src: &str) -> Option<String> {
+    let s = raw_src.trim();
+    if s.is_empty() || s.starts_with("data:") {
+        return None;
+    }
+    if s.starts_with("https://") || s.starts_with("http://") {
+        return Some(s.to_string());
+    }
+    let clean = s.trim_start_matches("./").trim_start_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "https://huggingface.co/{}/resolve/main/{}",
+        normalize_repo_id(repo_id),
+        clean
+    ))
+}
+
+fn is_supported_raster_image_url(url: &str) -> bool {
+    let base = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    base.ends_with(".png")
+        || base.ends_with(".jpg")
+        || base.ends_with(".jpeg")
+        || base.ends_with(".webp")
+        || base.ends_with(".gif")
+}
+
+/// Strip multiline HTML comments `<!-- ... -->` outside fenced code blocks.
+fn strip_multiline_html_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_code = false;
+    let mut in_comment = false;
+
+    for line in input.lines() {
+        let trimmed = line.trim_start();
+        if !in_comment && trimmed.starts_with("```") {
+            in_code = !in_code;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_code {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        let mut rest = line;
+        let mut line_buf = String::new();
+        while !rest.is_empty() {
+            if in_comment {
+                if let Some(end) = rest.find("-->") {
+                    in_comment = false;
+                    rest = &rest[end + 3..];
+                } else {
+                    rest = "";
+                }
+            } else if let Some(start) = rest.find("<!--") {
+                line_buf.push_str(&rest[..start]);
+                in_comment = true;
+                rest = &rest[start + 4..];
+            } else {
+                line_buf.push_str(rest);
+                rest = "";
+            }
+        }
+        if !in_comment || !line_buf.trim().is_empty() {
+            out.push_str(&line_buf);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Parse a raw Hugging Face `README.md` into structured metadata, native shields.io badges,
+/// resolved raster image URLs, and clean Markdown with preserved links/images/details.
+pub fn parse_hf_readme(repo_id: &str, raw: &str) -> HfReadmeDoc {
+    let repo = normalize_repo_id(repo_id);
+    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+    let (meta, body_raw) = if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end) = rest.find("\n---") {
+            let yaml = &rest[..end];
+            let body = rest[end + 4..].trim_start();
+            (parse_yaml_frontmatter(yaml), body)
+        } else {
+            (HfReadmeMeta::default(), trimmed)
+        }
+    } else {
+        (HfReadmeMeta::default(), trimmed)
+    };
+
+    let no_comments = strip_multiline_html_comments(body_raw);
+    let mut badges: Vec<HfReadmeBadge> = Vec::new();
+    let mut image_urls: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(no_comments.len());
+
+    let mut in_code_fence = false;
+    let mut prev_was_nav = false;
+    let mut active_href: Option<String> = None;
+    let mut active_link_text = String::new();
+    let mut in_summary = false;
+    let mut summary_buf = String::new();
+
+    for raw_line in no_comments.lines() {
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            prev_was_nav = false;
+            out.push_str(raw_line);
+            out.push('\n');
+            continue;
+        }
+        if in_code_fence {
+            out.push_str(raw_line);
+            out.push('\n');
+            continue;
+        }
+
+        // Handle pure Markdown image lines `![alt](src)` or linked badge `[![alt](img)](url)`
+        let t_line = raw_line.trim();
+        if t_line.starts_with("![") && t_line.ends_with(')') {
+            if let Some(mid) = t_line.find("](") {
+                let alt = &t_line[2..mid];
+                let src = &t_line[mid + 2..t_line.len() - 1];
+                if let Some(badge) = parse_shields_badge(src, None) {
+                    badges.push(badge);
+                    continue;
+                }
+                if let Some(resolved) = resolve_hf_asset_url(&repo, src) {
+                    if is_supported_raster_image_url(&resolved) {
+                        if !image_urls.contains(&resolved)
+                            && image_urls.len() < MAX_README_IMAGES_PER_DOC
+                        {
+                            image_urls.push(resolved.clone());
+                        }
+                        out.push_str(&format_img_directive(&resolved, alt, None, None, None));
+                        out.push('\n');
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Walk characters on non-code lines to convert safe HTML tags into lightweight directives
+        let mut line_clean = String::with_capacity(raw_line.len());
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                if let Some(rel_end) = raw_line[i + 1..].find('>') {
+                    let tag_inner = raw_line[i + 1..i + 1 + rel_end].trim();
+                    let is_html_tag = tag_inner.starts_with('!')
+                        || tag_inner.starts_with('/')
+                        || tag_inner
+                            .bytes()
+                            .next()
+                            .is_some_and(|b| b.is_ascii_alphabetic());
+                    if is_html_tag {
+                        let is_closing = tag_inner.starts_with('/');
+                        let tag_low = tag_inner
+                            .trim_start_matches('/')
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_end_matches('/')
+                            .to_ascii_lowercase();
+
+                        match (is_closing, tag_low.as_str()) {
+                            (false, "a") => {
+                                active_href = extract_html_attr(tag_inner, "href");
+                                active_link_text.clear();
+                            }
+                            (true, "a") => {
+                                if let Some(href) = active_href.take() {
+                                    let txt = active_link_text.trim();
+                                    if !txt.is_empty() {
+                                        line_clean.push_str(&format!("[{txt}]({href})"));
+                                    }
+                                }
+                                active_link_text.clear();
+                            }
+                            (false, "img") => {
+                                if let Some(src) = extract_html_attr(tag_inner, "src") {
+                                    let alt = extract_html_attr(tag_inner, "alt")
+                                        .unwrap_or_default();
+                                    let html_w = parse_html_px(tag_inner, "width");
+                                    let html_h = parse_html_px(tag_inner, "height");
+                                    if let Some(badge) =
+                                        parse_shields_badge(&src, active_href.clone())
+                                    {
+                                        badges.push(badge);
+                                    } else if let Some(resolved) =
+                                        resolve_hf_asset_url(&repo, &src)
+                                    {
+                                        if is_supported_raster_image_url(&resolved) {
+                                            if !image_urls.contains(&resolved)
+                                                && image_urls.len() < MAX_README_IMAGES_PER_DOC
+                                            {
+                                                image_urls.push(resolved.clone());
+                                            }
+                                            if !line_clean.ends_with('\n')
+                                                && !line_clean.trim().is_empty()
+                                            {
+                                                line_clean.push('\n');
+                                            }
+                                            line_clean.push_str(&format_img_directive(
+                                                &resolved,
+                                                &alt,
+                                                html_w,
+                                                html_h,
+                                                active_href.as_deref(),
+                                            ));
+                                            line_clean.push('\n');
+                                        }
+                                    }
+                                }
+                            }
+                            (false, "details") => {
+                                if !line_clean.ends_with('\n') && !line_clean.trim().is_empty() {
+                                    line_clean.push('\n');
+                                }
+                                line_clean.push_str(":::details Details\n");
+                            }
+                            (true, "details") => {
+                                if !line_clean.ends_with('\n') && !line_clean.trim().is_empty() {
+                                    line_clean.push('\n');
+                                }
+                                line_clean.push_str(":::enddetails\n");
+                            }
+                            (false, "summary") => {
+                                in_summary = true;
+                                summary_buf.clear();
+                            }
+                            (true, "summary") => {
+                                in_summary = false;
+                                let title = strip_unsupported_emojis(&decode_html_entities(
+                                    summary_buf.trim(),
+                                ));
+                                if !title.is_empty() {
+                                    line_clean.push_str(&format!(":::summary {title}\n"));
+                                }
+                                summary_buf.clear();
+                            }
+                            (false, "em" | "i") | (true, "em" | "i") => {
+                                if active_href.is_some() {
+                                    active_link_text.push('*');
+                                } else {
+                                    line_clean.push('*');
+                                }
+                            }
+                            (false, "strong" | "b") | (true, "strong" | "b") => {
+                                if active_href.is_some() {
+                                    active_link_text.push_str("**");
+                                } else {
+                                    line_clean.push_str("**");
+                                }
+                            }
+                            (false, "code") | (true, "code") => {
+                                if active_href.is_some() {
+                                    active_link_text.push('`');
+                                } else {
+                                    line_clean.push('`');
+                                }
+                            }
+                            (false, "sup") => line_clean.push('^'),
+                            (false, "sub") => line_clean.push('_'),
+                            (_, "br" | "p" | "div" | "li" | "tr") => {
+                                if !line_clean.ends_with('\n') && !line_clean.trim().is_empty() {
+                                    line_clean.push('\n');
+                                }
+                            }
+                            _ => {}
+                        }
+
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(ch) = raw_line[i..].chars().next() {
+                if in_summary {
+                    summary_buf.push(ch);
+                } else if active_href.is_some() {
+                    active_link_text.push(ch);
+                } else {
+                    line_clean.push(ch);
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        let decoded = decode_html_entities(&line_clean);
+        let no_emoji = strip_unsupported_emojis(&decoded);
+        let t = no_emoji.trim();
+        if t.is_empty() && !raw_line.trim().is_empty() {
+            continue;
+        }
+        if !t.starts_with(":::") && is_structural_nav_bar(t, prev_was_nav) {
+            prev_was_nav = true;
+            continue;
+        }
+        prev_was_nav = false;
+        out.push_str(&no_emoji);
+        out.push('\n');
+    }
+
+    // Collapse consecutive blank lines and attach `:::summary <title>` directly onto `:::details`
+    let mut lines_merged: Vec<String> = Vec::new();
+    let mut blanks = 0usize;
+    for line in out.lines() {
+        let t = line.trim();
+        if let Some(title) = t.strip_prefix(":::summary ") {
+            while lines_merged.last().is_some_and(|l| l.is_empty()) {
+                lines_merged.pop();
+            }
+            if let Some(last) = lines_merged.last_mut() {
+                if last.starts_with(":::details ") {
+                    *last = format!(":::details {title}");
+                    blanks = 0;
+                    continue;
+                }
+            }
+        }
+        if t.is_empty() {
+            blanks += 1;
+            if blanks <= 1 {
+                lines_merged.push(String::new());
+            }
+        } else {
+            blanks = 0;
+            lines_merged.push(line.trim_end().to_string());
+        }
+    }
+
+    HfReadmeDoc {
+        repo_id: repo,
+        meta,
+        badges,
+        markdown: lines_merged.join("\n").trim().to_string(),
+        image_urls,
+    }
+}
+
+/// Fetch and parse `README.md` for a Hugging Face model repository.
+pub async fn fetch_hf_readme(repo_id: &str, token: Option<&str>) -> Result<HfReadmeDoc, String> {
     let repo = normalize_repo_id(repo_id);
     if !repo.contains('/') {
         return Err("Invalid repo ID".to_string());
@@ -725,12 +1312,89 @@ pub async fn fetch_hf_readme(repo_id: &str, token: Option<&str>) -> Result<Strin
             req = req.bearer_auth(t);
         }
     }
-    let resp = req.send().await.map_err(|e| format!("README fetch failed: {e}"))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("README fetch failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("No README available (HTTP {})", resp.status()));
     }
-    let text = resp.text().await.map_err(|e| format!("README read failed: {e}"))?;
-    Ok(strip_readme_frontmatter(&text))
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("README read failed: {e}"))?;
+    Ok(parse_hf_readme(&repo, &text))
+}
+
+/// Download and decode a raster image (PNG/JPEG/WebP/GIF) for a README with strict size and dimension caps.
+pub async fn fetch_and_decode_readme_image(
+    url: &str,
+    token: Option<&str>,
+) -> Result<DecodedReadmeImage, String> {
+    let http = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("HTTP error: {e}"))?;
+    let mut req = http.get(url);
+    if url.starts_with("https://huggingface.co/") {
+        if let Some(tok) = token {
+            let t = tok.trim();
+            if !t.is_empty() {
+                req = req.bearer_auth(t);
+            }
+        }
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Image fetch failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Image HTTP {}", resp.status()));
+    }
+    if resp.content_length().is_some_and(|len| len as usize > MAX_README_IMAGE_BYTES) {
+        return Err("Image exceeds 4 MB limit".to_string());
+    }
+    let mut buf: Vec<u8> = Vec::with_capacity(
+        resp.content_length()
+            .unwrap_or(64 * 1024)
+            .min(MAX_README_IMAGE_BYTES as u64) as usize,
+    );
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Image read failed: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_README_IMAGE_BYTES {
+            return Err("Image exceeds 4 MB limit".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    // Decode & downscale on blocking pool so Tokio worker threads stay responsive
+    tokio::task::spawn_blocking(move || {
+        let mut img =
+            image::load_from_memory(&buf).map_err(|e| format!("Image decode failed: {e}"))?;
+        if img.width() > MAX_README_IMAGE_WIDTH {
+            let new_h = ((img.height() as f64 / img.width() as f64) * MAX_README_IMAGE_WIDTH as f64)
+                .round()
+                .max(1.0) as u32;
+            img = img.resize(
+                MAX_README_IMAGE_WIDTH,
+                new_h,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        let rgba_img = img.to_rgba8();
+        let (w, h) = rgba_img.dimensions();
+        Ok(DecodedReadmeImage {
+            width: w as usize,
+            height: h as usize,
+            rgba: rgba_img.into_raw(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Image decode task failed: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -806,7 +1470,7 @@ pub fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
-fn normalize_repo_id(repo_id: &str) -> String {
+pub fn normalize_repo_id(repo_id: &str) -> String {
     repo_id
         .trim()
         .trim_start_matches("https://huggingface.co/")
@@ -1523,7 +2187,8 @@ pub async fn download_file_parallel_resumable(
         }
     });
 
-    // Spawn one worker per incomplete chunk
+    // Spawn one worker per incomplete chunk using a child token so a fatal error
+    // immediately cancels sibling workers instead of leaking bandwidth/handles.
     let chunk_indices: Vec<usize> = {
         let st = shared_state.lock().unwrap_or_else(|e| e.into_inner());
         st.chunks
@@ -1533,7 +2198,8 @@ pub async fn download_file_parallel_resumable(
             .collect()
     };
 
-    let mut handles = Vec::with_capacity(chunk_indices.len());
+    let worker_cancel = cancel.child_token();
+    let mut join_set = tokio::task::JoinSet::new();
     for chunk_idx in chunk_indices {
         let http = http.clone();
         let url = url.to_string();
@@ -1541,9 +2207,9 @@ pub async fn download_file_parallel_resumable(
         let token = auth_token.map(String::from);
         let st_arc = shared_state.clone();
         let counter = downloaded_counter.clone();
-        let cancel = cancel.clone();
+        let w_cancel = worker_cancel.clone();
 
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             download_single_chunk(
                 &http,
                 &url,
@@ -1552,24 +2218,28 @@ pub async fn download_file_parallel_resumable(
                 chunk_idx,
                 st_arc,
                 counter,
-                cancel,
+                w_cancel,
             )
             .await
-        }));
+        });
     }
 
     let mut first_err: Option<String> = None;
-    for h in handles {
-        match h.await {
+    while let Some(res) = join_set.join_next().await {
+        match res {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                if first_err.is_none() {
+                if first_err.is_none() && e != "PAUSED" {
+                    first_err = Some(e);
+                    worker_cancel.cancel();
+                } else if first_err.is_none() {
                     first_err = Some(e);
                 }
             }
             Err(e) => {
                 if first_err.is_none() {
                     first_err = Some(format!("Worker panicked: {e}"));
+                    worker_cancel.cancel();
                 }
             }
         }
@@ -1704,6 +2374,12 @@ async fn stream_chunk_once(
         _ = cancel.cancelled() => return Err("PAUSED".to_string()),
         r = req.send() => r.map_err(|e| format!("Request error: {e}"))?,
     };
+    if range_start > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!(
+            "Server ignored Range header (expected HTTP 206, got HTTP {})",
+            resp.status()
+        ));
+    }
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT && !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -2208,5 +2884,78 @@ mod tests {
 
         srv_cancel.cancel();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parses_hf_readme_frontmatter_badges_images_and_details() {
+        let raw = r#"---
+library_name: llama.cpp
+license: other
+license_name: openmdw-1.1
+license_link: https://openmdw.ai/license/1-1/
+pipeline_tag: text-generation
+language:
+- en
+tags:
+- nvidia
+- gguf
+datasets:
+- nvidia/nemotron-post-training-v3
+---
+
+# NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF
+
+<div align="center">
+  <a href="https://openmdw.ai/license/1-1/">
+    <img alt="License" src="https://img.shields.io/badge/License-OpenMDW--1.1-f5de53"/>
+  </a>
+</div>
+
+<!--
+Multiline comment should be stripped
+-->
+
+<div align="center">
+  <img src="./dory_arch_overview.png" alt="Dory2.0 architecture" width="800">
+</div>
+
+<details>
+<summary>Benchmarks</summary>
+Some benchmark details.
+</details>
+
+**Paper:** [One Model to Loop Them All](https://arxiv.org/abs/2610.12582)
+"#;
+
+        let doc = parse_hf_readme("nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF", raw);
+        assert_eq!(doc.meta.library_name.as_deref(), Some("llama.cpp"));
+        assert_eq!(doc.meta.license.as_deref(), Some("openmdw-1.1"));
+        assert_eq!(
+            doc.meta.license_link.as_deref(),
+            Some("https://openmdw.ai/license/1-1/")
+        );
+        assert_eq!(doc.meta.pipeline_tag.as_deref(), Some("text-generation"));
+        assert_eq!(doc.meta.languages, vec!["en"]);
+        assert_eq!(doc.meta.tags, vec!["nvidia", "gguf"]);
+        assert_eq!(doc.meta.datasets, vec!["nvidia/nemotron-post-training-v3"]);
+
+        assert_eq!(doc.badges.len(), 1);
+        assert_eq!(doc.badges[0].label, "License");
+        assert_eq!(doc.badges[0].message, "OpenMDW-1.1");
+        assert_eq!(doc.badges[0].color_hex.as_deref(), Some("f5de53"));
+        assert_eq!(
+            doc.badges[0].link_url.as_deref(),
+            Some("https://openmdw.ai/license/1-1/")
+        );
+
+        assert_eq!(
+            doc.image_urls,
+            vec!["https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/dory_arch_overview.png"]
+        );
+        assert!(!doc.markdown.contains("Multiline comment"));
+        assert!(doc.markdown.contains(":::img https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/dory_arch_overview.png|Dory2.0 architecture"));
+        assert!(doc.markdown.contains(":::details Benchmarks"));
+        assert!(doc.markdown.contains(":::enddetails"));
+        assert!(doc.markdown.contains("[One Model to Loop Them All](https://arxiv.org/abs/2610.12582)"));
     }
 }

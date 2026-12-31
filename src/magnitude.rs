@@ -22,11 +22,11 @@ pub fn magnitude_binary_name() -> &'static str {
     }
 }
 
-pub fn magnitude_engine_name() -> &'static str {
+pub fn magnitude_engine_candidates() -> &'static [&'static str] {
     if cfg!(windows) {
-        "magnitude-acn.exe"
+        &["magnitude-service.exe", "magnitude-acn.exe"]
     } else {
-        "magnitude-acn"
+        &["magnitude-service", "magnitude-acn"]
     }
 }
 
@@ -85,18 +85,25 @@ pub fn detect_magnitude_binary(configured: Option<&Path>) -> Option<PathBuf> {
     hardware::resolve_executable(Path::new(magnitude_binary_name()))
 }
 
-/// Find sibling `magnitude-acn(.exe)` engine binary near the CLI binary.
+/// Find sibling `magnitude-service(.exe)` or `magnitude-acn(.exe)` engine binary near the CLI binary.
 pub fn find_sibling_magnitude_engine(cli_exe: &Path) -> Option<PathBuf> {
     let dir = cli_exe.parent()?;
-    let target = magnitude_engine_name();
-    let direct = dir.join(target);
-    if direct.is_file() {
-        return Some(direct);
+    for target in magnitude_engine_candidates() {
+        let direct = dir.join(target);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let in_bin = dir.join("bin").join(target);
+        if in_bin.is_file() {
+            return Some(in_bin);
+        }
     }
     // Check parent root (e.g. if CLI is inside `bin/magnitude`)
     if let Some(parent) = dir.parent() {
-        if let Some(found) = find_file_recursive(parent, target, 0) {
-            return Some(found);
+        for target in magnitude_engine_candidates() {
+            if let Some(found) = find_file_recursive(parent, target, 0) {
+                return Some(found);
+            }
         }
     }
     None

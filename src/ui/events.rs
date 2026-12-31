@@ -1,3 +1,5 @@
+use super::downloads_panel::{BinaryDownloadStatus, MAX_BINARY_DOWNLOAD_HISTORY};
+use super::notifications::{NotificationCategory, NotificationLevel};
 use super::{
     AppCommand, AsyncUiEvent, HardwareEvent, LlamaLauncherApp, TelemetrySample, UiInstance,
     MAX_BENCH_LOG_LINES,
@@ -275,7 +277,44 @@ impl LlamaLauncherApp {
                 }
                 AsyncUiEvent::HfReadme(res) => {
                     self.hf_ui.fetching_readme = false;
+                    let images_to_fetch = if let Ok(ref doc) = res {
+                        if doc.repo_id == hf::normalize_repo_id(&self.hf_ui.selected_repo) {
+                            Some((doc.repo_id.clone(), doc.image_urls.clone()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     self.hf_ui.repo_readme = Some(res);
+                    if let Some((repo_id, urls)) = images_to_fetch {
+                        self.trigger_readme_images(repo_id, urls);
+                    }
+                }
+                AsyncUiEvent::HfReadmeImage {
+                    repo_id,
+                    url,
+                    result,
+                } => {
+                    if repo_id != hf::normalize_repo_id(&self.hf_ui.selected_repo) {
+                        continue;
+                    }
+                    let state = match result {
+                        Ok(img) => {
+                            let color_img = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                                [img.width, img.height],
+                                &img.rgba,
+                            );
+                            let tex = self.egui_ctx.load_texture(
+                                format!("hf_readme_img:{url}"),
+                                color_img,
+                                eframe::egui::TextureOptions::LINEAR,
+                            );
+                            super::ReadmeImageState::Ready(tex, [img.width, img.height])
+                        }
+                        Err(_) => super::ReadmeImageState::Failed,
+                    };
+                    self.hf_ui.readme_images.insert(url, state);
                 }
                 AsyncUiEvent::OnlineSkills(res) => {
                     self.skills_ui.online_fetching = false;
@@ -337,49 +376,108 @@ impl LlamaLauncherApp {
         while let Ok(ev) = self.dl_rx.try_recv() {
             match ev {
                 DownloadEvent::Progress {
+                    job_id,
                     label,
                     downloaded,
                     total,
+                    speed_bps,
+                    chunk_ratios,
                 } => {
-                    if let Some(dl) = &mut self.active_download {
-                        dl.label = label;
+                    if let Some(dl) = self.binary_downloads.iter_mut().find(|b| b.id == job_id) {
+                        dl.status = BinaryDownloadStatus::Downloading;
+                        dl.status_detail = label;
                         dl.downloaded = downloaded;
-                        dl.total = total;
+                        if total > 0 {
+                            dl.total = total;
+                        }
+                        dl.speed_bps = speed_bps;
+                        dl.chunk_ratios = chunk_ratios;
                     }
                 }
-                DownloadEvent::Status(s) => {
-                    if let Some(dl) = &mut self.active_download {
-                        dl.status = s;
+                DownloadEvent::Status { job_id, status } => {
+                    if let Some(dl) = self.binary_downloads.iter_mut().find(|b| b.id == job_id) {
+                        if status.starts_with("Extracting") || status.starts_with("Verifying") {
+                            dl.status = BinaryDownloadStatus::Extracting;
+                            dl.speed_bps = 0.0;
+                        }
+                        dl.status_detail = status;
                     }
                 }
-                DownloadEvent::LlamaInstalled(inst) => {
-                    self.active_download = None;
+                DownloadEvent::LlamaInstalled {
+                    job_id,
+                    installation: inst,
+                } => {
                     let exe = inst.path.clone();
                     let lbl = inst.label.clone();
+                    if let Some(dl) = self.binary_downloads.iter_mut().find(|b| b.id == job_id) {
+                        dl.status = BinaryDownloadStatus::Completed;
+                        dl.status_detail = format!("Installed {lbl}");
+                        dl.downloaded = dl.total.max(dl.downloaded);
+                        dl.speed_bps = 0.0;
+                        dl.dest_path = Some(exe.clone());
+                        dl.cancel = None;
+                    }
+                    self.trim_binary_download_history();
                     self.config
                         .llama_installations
                         .retain(|i| i.path != inst.path);
                     self.config.llama_installations.push(inst);
                     self.select_llama_installation(exe);
-                    self.set_toast(format!("Installed & switched to llama-server {lbl}"));
+                    self.notify(
+                        NotificationLevel::Success,
+                        NotificationCategory::Download,
+                        format!("Installed & switched to llama-server {lbl}"),
+                    );
                 }
-                DownloadEvent::MagnitudeInstalled(path) => {
-                    self.active_download = None;
+                DownloadEvent::MagnitudeInstalled { job_id, path } => {
+                    if let Some(dl) = self.binary_downloads.iter_mut().find(|b| b.id == job_id) {
+                        dl.status = BinaryDownloadStatus::Completed;
+                        dl.status_detail = "Installed & verified".to_string();
+                        dl.downloaded = dl.total.max(dl.downloaded);
+                        dl.speed_bps = 0.0;
+                        dl.dest_path = Some(path.clone());
+                        dl.cancel = None;
+                    }
+                    self.trim_binary_download_history();
                     self.config.magnitude_path = Some(path.clone());
                     self.save_config_quiet();
                     self.send_cmd(AppCommand::RefreshMagnitude {
                         mag_override: Some(path),
                     });
                     self.refresh_readiness_report();
-                    self.set_toast("Installed Magnitude CLI & engine");
+                    self.notify(
+                        NotificationLevel::Success,
+                        NotificationCategory::Download,
+                        "Installed Magnitude CLI & engine",
+                    );
                 }
-                DownloadEvent::Error(e) => {
-                    self.active_download = None;
-                    self.set_toast(format!("Download error: {e}"));
+                DownloadEvent::Error { job_id, error } => {
+                    if let Some(dl) = self.binary_downloads.iter_mut().find(|b| b.id == job_id) {
+                        dl.status = BinaryDownloadStatus::Failed(error.clone());
+                        dl.status_detail = "Failed".to_string();
+                        dl.speed_bps = 0.0;
+                        dl.cancel = None;
+                    }
+                    self.trim_binary_download_history();
+                    self.notify(
+                        NotificationLevel::Error,
+                        NotificationCategory::Download,
+                        format!("Download error: {error}"),
+                    );
                 }
-                DownloadEvent::Cancelled => {
-                    self.active_download = None;
-                    self.set_toast("Download cancelled");
+                DownloadEvent::Cancelled { job_id } => {
+                    if let Some(dl) = self.binary_downloads.iter_mut().find(|b| b.id == job_id) {
+                        dl.status = BinaryDownloadStatus::Cancelled;
+                        dl.status_detail = "Cancelled".to_string();
+                        dl.speed_bps = 0.0;
+                        dl.cancel = None;
+                    }
+                    self.trim_binary_download_history();
+                    self.notify(
+                        NotificationLevel::Warning,
+                        NotificationCategory::Download,
+                        "Download cancelled",
+                    );
                 }
             }
         }
@@ -435,9 +533,13 @@ impl LlamaLauncherApp {
                     hf_jobs_dirty = true;
                     let added = store::scan_models_into(&mut self.config, &dest_dir);
                     self.save_config_quiet();
-                    self.set_toast(format!(
-                        "Download complete ({files_count} file(s)); added {added} model(s)"
-                    ));
+                    self.notify(
+                        NotificationLevel::Success,
+                        NotificationCategory::Download,
+                        format!(
+                            "Download complete ({files_count} file(s)); added {added} model(s)"
+                        ),
+                    );
                 }
                 HfDownloadEvent::Failed {
                     job_id,
@@ -455,13 +557,29 @@ impl LlamaLauncherApp {
                         job.cancel = None;
                     }
                     hf_jobs_dirty = true;
-                    self.set_toast(format!("HF download failed: {error}"));
+                    self.notify(
+                        NotificationLevel::Error,
+                        NotificationCategory::Download,
+                        format!("HF download failed: {error}"),
+                    );
                 }
             }
         }
         if hf_jobs_dirty {
             self.persist_hf_downloads();
         }
+    }
+
+    fn trim_binary_download_history(&mut self) {
+        let mut finished_seen = 0usize;
+        self.binary_downloads.retain(|b| {
+            if b.status.is_active() {
+                true
+            } else {
+                finished_seen += 1;
+                finished_seen <= MAX_BINARY_DOWNLOAD_HISTORY
+            }
+        });
     }
 
 

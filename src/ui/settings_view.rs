@@ -115,9 +115,7 @@ impl LlamaLauncherApp {
                                 if ui.button("+ Add Existing").clicked() {
                                     let dlg = rfd::FileDialog::new();
                                     #[cfg(windows)]
-                                    {
-                                        dlg = dlg.add_filter("Executable", &["exe"]);
-                                    }
+                                    let dlg = dlg.add_filter("Executable", &["exe"]);
                                     if let Some(p) = dlg.pick_file() {
                                         let label = store::infer_install_label(&p);
                                         let (tag, backend) = store::infer_tag_and_backend(&p);
@@ -272,9 +270,12 @@ impl LlamaLauncherApp {
                                 } else {
                                     "Download Magnitude CLI"
                                 };
+                                let mag_downloading = self.has_active_binary_download_of(
+                                    super::downloads_panel::BinaryDownloadKind::Magnitude,
+                                );
                                 if ui
                                     .add_enabled(
-                                        self.active_download.is_none(),
+                                        !mag_downloading,
                                         egui::Button::new(
                                             egui::RichText::new(dl_lbl).color(theme::ACCENT_CYAN),
                                         ),
@@ -344,9 +345,12 @@ impl LlamaLauncherApp {
                 };
                 let mut check_release_clicked = false;
                 let mut download_asset_idx: Option<usize> = None;
+                let mut open_dl_mgr_clicked = false;
                 let latest_rel_clone = self.latest_release.clone();
                 let checking_rel = self.checking_release;
-                let has_active_dl = self.active_download.is_some();
+                let has_active_dl = self.has_active_binary_download_of(
+                    super::downloads_panel::BinaryDownloadKind::LlamaServer,
+                );
 
                 editor::draw_section_card(
                     ui,
@@ -488,7 +492,17 @@ impl LlamaLauncherApp {
                             }
                         }
 
-                        self.draw_active_download_bar(ui);
+                        if has_active_dl || self.active_download_count() > 0 {
+                            settings_row(
+                                ui,
+                                "Downloads:",
+                                Box::new(|ui| {
+                                    if ui.button("Open Download Manager").clicked() {
+                                        open_dl_mgr_clicked = true;
+                                    }
+                                }),
+                            );
+                        }
                     },
                 );
 
@@ -497,6 +511,9 @@ impl LlamaLauncherApp {
                 }
                 if let Some(idx) = download_asset_idx {
                     self.trigger_llama_download(idx);
+                }
+                if open_dl_mgr_clicked {
+                    self.open_downloads_drawer();
                 }
 
                 ui.add_space(6.0);

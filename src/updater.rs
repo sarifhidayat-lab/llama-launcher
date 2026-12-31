@@ -1,7 +1,8 @@
 use crate::hardware::apply_shared_lib_env_tokio;
+use crate::hf::{self, HfDownloadEvent};
 use crate::model::LlamaInstallation;
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncWriteExt;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -29,15 +30,32 @@ pub struct LlamaReleaseInfo {
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
     Progress {
+        job_id: u64,
         label: String,
         downloaded: u64,
         total: u64,
+        speed_bps: f64,
+        chunk_ratios: Vec<f32>,
     },
-    Status(String),
-    LlamaInstalled(LlamaInstallation),
-    MagnitudeInstalled(PathBuf),
-    Error(String),
-    Cancelled,
+    Status {
+        job_id: u64,
+        status: String,
+    },
+    LlamaInstalled {
+        job_id: u64,
+        installation: LlamaInstallation,
+    },
+    MagnitudeInstalled {
+        job_id: u64,
+        path: PathBuf,
+    },
+    Error {
+        job_id: u64,
+        error: String,
+    },
+    Cancelled {
+        job_id: u64,
+    },
 }
 
 pub fn llama_binary_name() -> &'static str {
@@ -331,92 +349,83 @@ fn pick_release_from_list(list: &[serde_json::Value]) -> Option<LlamaReleaseInfo
     fallback
 }
 
-async fn stream_download(
+#[allow(clippy::too_many_arguments)]
+async fn parallel_download(
     http: &reqwest::Client,
     url: &str,
     dest: &Path,
     auth_token: Option<&str>,
+    connections: u8,
+    job_id: u64,
+    base_offset: u64,
+    job_total: u64,
     label: &str,
     cancel: &CancellationToken,
     tx: &mpsc::UnboundedSender<DownloadEvent>,
-    repaint: &(dyn Fn() + Send + Sync),
-) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("Failed to create dir: {e}"))?;
-    }
-    let part = dest.with_extension("part");
-    let mut req = http.get(url);
-    if let Some(tok) = auth_token {
-        let t = tok.trim();
-        if !t.is_empty() {
-            req = req.bearer_auth(t);
-        }
-    }
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Download request failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Download HTTP {}", resp.status()));
-    }
-    let total = resp.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(&part)
-        .await
-        .map_err(|e| format!("Create file failed: {e}"))?;
-
-    let mut downloaded: u64 = 0;
-    let mut last_emit = std::time::Instant::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err("CANCELLED".to_string());
-            }
-            chunk_res = resp.chunk() => {
-                match chunk_res {
-                    Ok(Some(bytes)) => {
-                        file.write_all(&bytes).await.map_err(|e| format!("Write failed: {e}"))?;
-                        downloaded += bytes.len() as u64;
-                        if last_emit.elapsed().as_millis() >= 120 {
-                            last_emit = std::time::Instant::now();
-                            let _ = tx.send(DownloadEvent::Progress {
-                                label: label.to_string(),
-                                downloaded,
-                                total,
-                            });
-                            repaint();
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&part).await;
-                        return Err(format!("Stream error: {e}"));
-                    }
-                }
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<u64, String> {
+    let (hf_tx, mut hf_rx) = mpsc::unbounded_channel::<HfDownloadEvent>();
+    let fwd_tx = tx.clone();
+    let fwd_repaint = repaint.clone();
+    let fwd_handle = tokio::spawn(async move {
+        while let Some(ev) = hf_rx.recv().await {
+            if let HfDownloadEvent::Progress {
+                file_label,
+                downloaded,
+                total,
+                speed_bps,
+                chunk_ratios,
+                ..
+            } = ev
+            {
+                let _ = fwd_tx.send(DownloadEvent::Progress {
+                    job_id,
+                    label: file_label,
+                    downloaded,
+                    total,
+                    speed_bps,
+                    chunk_ratios,
+                });
+                fwd_repaint();
             }
         }
-    }
-    file.flush()
-        .await
-        .map_err(|e| format!("Flush failed: {e}"))?;
-    drop(file);
-
-    let _ = tx.send(DownloadEvent::Progress {
-        label: label.to_string(),
-        downloaded,
-        total: total.max(downloaded),
     });
-    repaint();
 
-    tokio::fs::rename(&part, dest)
-        .await
-        .map_err(|e| format!("Rename failed: {e}"))?;
-    Ok(())
+    let job_id_str = job_id.to_string();
+    let res = hf::download_file_parallel_resumable(
+        http,
+        url,
+        dest,
+        auth_token,
+        connections,
+        base_offset,
+        job_total,
+        &job_id_str,
+        label,
+        cancel,
+        &hf_tx,
+        repaint,
+    )
+    .await;
+
+    // Always close channel and join bridge task so no task leaks
+    drop(hf_tx);
+    let _ = fwd_handle.await;
+
+    match res {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            // Binary downloads do not resume across cancel/error — clean temp artifacts immediately
+            let _ = tokio::fs::remove_file(hf::part_file_path(dest)).await;
+            let _ = tokio::fs::remove_file(hf::state_file_path(dest)).await;
+            if cancel.is_cancelled() || e == "PAUSED" {
+                let _ = tokio::fs::remove_file(dest).await;
+                Err("CANCELLED".to_string())
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 async fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
@@ -432,6 +441,26 @@ async fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> 
 
     #[cfg(windows)]
     {
+        if name_low.ends_with(".tar.gz") || name_low.ends_with(".tgz") {
+            let tar_exe = std::env::var_os("SystemRoot")
+                .map(|root| PathBuf::from(root).join("System32").join("tar.exe"))
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from("tar"));
+            let mut cmd = tokio::process::Command::new(tar_exe);
+            cmd.args(["-xzf"]).arg(archive).arg("-C").arg(dest_dir);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let out = cmd
+                .output()
+                .await
+                .map_err(|e| format!("Failed to run tar: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "tar failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            return Ok(());
+        }
         if name_low.ends_with(".zip") {
             let src_esc = archive.to_string_lossy().replace('\'', "''");
             let dst_esc = dest_dir.to_string_lossy().replace('\'', "''");
@@ -519,23 +548,30 @@ fn find_binary_recursive(dir: &Path, target_name: &str, depth: usize) -> Option<
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn download_and_install_llama_asset(
+    job_id: u64,
     asset: ReleaseAsset,
     companion_cudart: Option<ReleaseAsset>,
     tag: String,
     binaries_root: PathBuf,
+    connections: u8,
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<DownloadEvent>,
     repaint: impl Fn() + Send + Sync + 'static,
 ) {
+    let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(repaint);
     let http = match reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(600))
+        .connect_timeout(std::time::Duration::from_secs(30))
         .build()
     {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(DownloadEvent::Error(format!("HTTP error: {e}")));
+            let _ = tx.send(DownloadEvent::Error {
+                job_id,
+                error: format!("HTTP error: {e}"),
+            });
             repaint();
             return;
         }
@@ -548,15 +584,25 @@ pub async fn download_and_install_llama_asset(
     );
     let dest_dir = binaries_root.join(&folder_name);
     let archive_path = binaries_root.join(&asset.name);
+    let job_total = asset
+        .size_bytes
+        .saturating_add(companion_cudart.as_ref().map(|c| c.size_bytes).unwrap_or(0));
 
-    let _ = tx.send(DownloadEvent::Status(format!("Downloading {}...", asset.name)));
+    let _ = tx.send(DownloadEvent::Status {
+        job_id,
+        status: format!("Downloading {}...", asset.name),
+    });
     repaint();
 
-    if let Err(e) = stream_download(
+    let first_bytes = match parallel_download(
         &http,
         &asset.download_url,
         &archive_path,
         None,
+        connections,
+        job_id,
+        0,
+        job_total,
         &asset.name,
         &cancel,
         &tx,
@@ -564,22 +610,35 @@ pub async fn download_and_install_llama_asset(
     )
     .await
     {
-        let ev = if e == "CANCELLED" {
-            DownloadEvent::Cancelled
-        } else {
-            DownloadEvent::Error(e)
-        };
-        let _ = tx.send(ev);
+        Ok(b) => b,
+        Err(e) => {
+            let ev = if e == "CANCELLED" {
+                DownloadEvent::Cancelled { job_id }
+            } else {
+                DownloadEvent::Error { job_id, error: e }
+            };
+            let _ = tx.send(ev);
+            repaint();
+            return;
+        }
+    };
+
+    if cancel.is_cancelled() {
+        let _ = tokio::fs::remove_file(&archive_path).await;
+        let _ = tx.send(DownloadEvent::Cancelled { job_id });
         repaint();
         return;
     }
 
-    let _ = tx.send(DownloadEvent::Status(format!("Extracting {}...", asset.name)));
+    let _ = tx.send(DownloadEvent::Status {
+        job_id,
+        status: format!("Extracting {}...", asset.name),
+    });
     repaint();
 
     if let Err(e) = extract_archive(&archive_path, &dest_dir).await {
         let _ = tokio::fs::remove_file(&archive_path).await;
-        let _ = tx.send(DownloadEvent::Error(e));
+        let _ = tx.send(DownloadEvent::Error { job_id, error: e });
         repaint();
         return;
     }
@@ -588,17 +647,21 @@ pub async fn download_and_install_llama_asset(
     // Auto-download & extract companion Windows CUDA runtime DLLs into the same directory
     if let Some(cudart) = companion_cudart {
         let cudart_path = binaries_root.join(&cudart.name);
-        let _ = tx.send(DownloadEvent::Status(format!(
-            "Downloading CUDA runtime {}...",
-            cudart.name
-        )));
+        let _ = tx.send(DownloadEvent::Status {
+            job_id,
+            status: format!("Downloading CUDA runtime {}...", cudart.name),
+        });
         repaint();
 
-        if let Err(e) = stream_download(
+        if let Err(e) = parallel_download(
             &http,
             &cudart.download_url,
             &cudart_path,
             None,
+            connections,
+            job_id,
+            first_bytes,
+            job_total.max(first_bytes + cudart.size_bytes),
             &cudart.name,
             &cancel,
             &tx,
@@ -607,19 +670,34 @@ pub async fn download_and_install_llama_asset(
         .await
         {
             let ev = if e == "CANCELLED" {
-                DownloadEvent::Cancelled
+                DownloadEvent::Cancelled { job_id }
             } else {
-                DownloadEvent::Error(format!("CUDA runtime download failed: {e}"))
+                DownloadEvent::Error {
+                    job_id,
+                    error: format!("CUDA runtime download failed: {e}"),
+                }
             };
             let _ = tx.send(ev);
             repaint();
             return;
         }
-        let _ = tx.send(DownloadEvent::Status("Extracting CUDA runtime DLLs...".into()));
+        if cancel.is_cancelled() {
+            let _ = tokio::fs::remove_file(&cudart_path).await;
+            let _ = tx.send(DownloadEvent::Cancelled { job_id });
+            repaint();
+            return;
+        }
+        let _ = tx.send(DownloadEvent::Status {
+            job_id,
+            status: "Extracting CUDA runtime DLLs...".into(),
+        });
         repaint();
         if let Err(e) = extract_archive(&cudart_path, &dest_dir).await {
             let _ = tokio::fs::remove_file(&cudart_path).await;
-            let _ = tx.send(DownloadEvent::Error(format!("CUDA runtime extract failed: {e}")));
+            let _ = tx.send(DownloadEvent::Error {
+                job_id,
+                error: format!("CUDA runtime extract failed: {e}"),
+            });
             repaint();
             return;
         }
@@ -627,10 +705,10 @@ pub async fn download_and_install_llama_asset(
     }
 
     let Some(exe_path) = find_binary_recursive(&dest_dir, llama_binary_name(), 0) else {
-        let _ = tx.send(DownloadEvent::Error(format!(
-            "{} not found inside extracted archive",
-            llama_binary_name()
-        )));
+        let _ = tx.send(DownloadEvent::Error {
+            job_id,
+            error: format!("{} not found inside extracted archive", llama_binary_name()),
+        });
         repaint();
         return;
     };
@@ -659,7 +737,10 @@ pub async fn download_and_install_llama_asset(
 
     let label = format!("{tag} ({})", asset.backend);
     let inst = LlamaInstallation::new(label, exe_path, tag, asset.backend);
-    let _ = tx.send(DownloadEvent::LlamaInstalled(inst));
+    let _ = tx.send(DownloadEvent::LlamaInstalled {
+        job_id,
+        installation: inst,
+    });
     repaint();
 }
 
@@ -691,9 +772,11 @@ pub fn match_magnitude_assets_for_platform(
         let is_arch = low.ends_with(".tar.gz") || low.ends_with(".tgz") || low.ends_with(".zip");
         is_arch && low.starts_with(prefix) && low.contains(os_tok) && low.contains(arch_tok)
     };
+    let cli_exact_prefix = format!("magnitude-cli-{os_tok}-");
     let cli = all
         .iter()
-        .find(|a| matches_plat(&a.name, "magnitude-cli-"))
+        .find(|a| matches_plat(&a.name, &cli_exact_prefix))
+        .or_else(|| all.iter().find(|a| matches_plat(&a.name, "magnitude-cli-")))
         .cloned();
     let engine = all
         .iter()
@@ -804,29 +887,38 @@ fn pick_magnitude_release(list: &[serde_json::Value]) -> Option<MagnitudeRelease
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn download_and_install_magnitude(
+    job_id: u64,
     info: MagnitudeReleaseInfo,
     binaries_root: PathBuf,
+    connections: u8,
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<DownloadEvent>,
     repaint: impl Fn() + Send + Sync + 'static,
 ) {
+    let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(repaint);
     let (Some(cli_asset), Some(engine_asset)) = (info.cli_asset, info.engine_asset) else {
-        let _ = tx.send(DownloadEvent::Error(
-            "Magnitude release is missing CLI or engine archive for this platform.".to_string(),
-        ));
+        let _ = tx.send(DownloadEvent::Error {
+            job_id,
+            error: "Magnitude release is missing CLI or engine archive for this platform."
+                .to_string(),
+        });
         repaint();
         return;
     };
 
     let http = match reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(600))
+        .connect_timeout(std::time::Duration::from_secs(30))
         .build()
     {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(DownloadEvent::Error(format!("HTTP error: {e}")));
+            let _ = tx.send(DownloadEvent::Error {
+                job_id,
+                error: format!("HTTP error: {e}"),
+            });
             repaint();
             return;
         }
@@ -834,16 +926,25 @@ pub async fn download_and_install_magnitude(
 
     let safe_tag = info.tag_name.replace(['@', '/', '\\', ' '], "-");
     let dest_dir = binaries_root.join(format!("magnitude-{safe_tag}"));
+    let job_total = cli_asset.size_bytes.saturating_add(engine_asset.size_bytes);
+    let mut base_offset: u64 = 0;
 
     for asset in [&cli_asset, &engine_asset] {
         let archive_path = binaries_root.join(&asset.name);
-        let _ = tx.send(DownloadEvent::Status(format!("Downloading {}...", asset.name)));
+        let _ = tx.send(DownloadEvent::Status {
+            job_id,
+            status: format!("Downloading {}...", asset.name),
+        });
         repaint();
-        if let Err(e) = stream_download(
+        match parallel_download(
             &http,
             &asset.download_url,
             &archive_path,
             None,
+            connections,
+            job_id,
+            base_offset,
+            job_total.max(base_offset + asset.size_bytes),
             &asset.name,
             &cancel,
             &tx,
@@ -851,20 +952,34 @@ pub async fn download_and_install_magnitude(
         )
         .await
         {
-            let ev = if e == "CANCELLED" {
-                DownloadEvent::Cancelled
-            } else {
-                DownloadEvent::Error(e)
-            };
-            let _ = tx.send(ev);
+            Ok(bytes) => {
+                base_offset = base_offset.saturating_add(bytes);
+            }
+            Err(e) => {
+                let ev = if e == "CANCELLED" {
+                    DownloadEvent::Cancelled { job_id }
+                } else {
+                    DownloadEvent::Error { job_id, error: e }
+                };
+                let _ = tx.send(ev);
+                repaint();
+                return;
+            }
+        }
+        if cancel.is_cancelled() {
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            let _ = tx.send(DownloadEvent::Cancelled { job_id });
             repaint();
             return;
         }
-        let _ = tx.send(DownloadEvent::Status(format!("Extracting {}...", asset.name)));
+        let _ = tx.send(DownloadEvent::Status {
+            job_id,
+            status: format!("Extracting {}...", asset.name),
+        });
         repaint();
         if let Err(e) = extract_archive(&archive_path, &dest_dir).await {
             let _ = tokio::fs::remove_file(&archive_path).await;
-            let _ = tx.send(DownloadEvent::Error(e));
+            let _ = tx.send(DownloadEvent::Error { job_id, error: e });
             repaint();
             return;
         }
@@ -872,19 +987,23 @@ pub async fn download_and_install_magnitude(
     }
 
     let cli_name = crate::magnitude::magnitude_binary_name();
-    let eng_name = crate::magnitude::magnitude_engine_name();
     let Some(cli_path) = find_binary_recursive(&dest_dir, cli_name, 0) else {
-        let _ = tx.send(DownloadEvent::Error(format!(
-            "{cli_name} not found inside extracted archive"
-        )));
+        let _ = tx.send(DownloadEvent::Error {
+            job_id,
+            error: format!("{cli_name} not found inside extracted archive"),
+        });
         repaint();
         return;
     };
-    let engine_path = find_binary_recursive(&dest_dir, eng_name, 0);
+    let engine_path = crate::magnitude::magnitude_engine_candidates()
+        .iter()
+        .find_map(|name| find_binary_recursive(&dest_dir, name, 0));
     if engine_path.is_none() {
-        let _ = tx.send(DownloadEvent::Error(format!(
-            "{eng_name} engine binary not found inside extracted archive"
-        )));
+        let expected = crate::magnitude::magnitude_engine_candidates().join(" or ");
+        let _ = tx.send(DownloadEvent::Error {
+            job_id,
+            error: format!("{expected} engine binary not found inside extracted archive"),
+        });
         repaint();
         return;
     }
@@ -904,17 +1023,24 @@ pub async fn download_and_install_magnitude(
     let _ = crate::magnitude::ensure_auto_update_disabled();
 
     // Post-extract smoke check to confirm CLI executes cleanly
-    let _ = tx.send(DownloadEvent::Status("Verifying Magnitude CLI...".into()));
+    let _ = tx.send(DownloadEvent::Status {
+        job_id,
+        status: "Verifying Magnitude CLI...".into(),
+    });
     repaint();
     if let Err(e) = crate::magnitude::run_cli_capture(&cli_path, &["--version"], 5).await {
-        let _ = tx.send(DownloadEvent::Error(format!(
-            "Magnitude smoke check failed: {e}"
-        )));
+        let _ = tx.send(DownloadEvent::Error {
+            job_id,
+            error: format!("Magnitude smoke check failed: {e}"),
+        });
         repaint();
         return;
     }
 
-    let _ = tx.send(DownloadEvent::MagnitudeInstalled(cli_path));
+    let _ = tx.send(DownloadEvent::MagnitudeInstalled {
+        job_id,
+        path: cli_path,
+    });
     repaint();
 }
 

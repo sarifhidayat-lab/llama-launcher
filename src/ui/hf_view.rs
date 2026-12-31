@@ -14,16 +14,7 @@ pub fn draw_hf_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
     draw_search_toolbar(app, ui);
     ui.add_space(6.0);
 
-    // Reserve bottom space for Downloads Manager when jobs exist
-    let has_jobs = !app.hf_ui.jobs.is_empty();
-    let dl_panel_h = if has_jobs {
-        (app.hf_ui.jobs.len().min(3) as f32 * 64.0 + 44.0).min(240.0)
-    } else {
-        0.0
-    };
-    let catalog_h =
-        (ui.available_height() - dl_panel_h - if has_jobs { 8.0 } else { 0.0 }).max(180.0);
-
+    let catalog_h = ui.available_height().max(180.0);
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), catalog_h),
         egui::Layout::top_down(egui::Align::LEFT),
@@ -31,11 +22,6 @@ pub fn draw_hf_view(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
             draw_catalog_grid(app, ui);
         },
     );
-
-    if has_jobs {
-        ui.add_space(6.0);
-        draw_downloads_panel(app, ui);
-    }
 
     if app.hf_ui.files_modal_open {
         draw_model_details_popup(app, ui.ctx());
@@ -667,14 +653,30 @@ fn draw_model_details_popup(app: &mut LlamaLauncherApp, ctx: &egui::Context) {
 
             ui.add_space(10.0);
 
-            // 3. README Preview Card
+            // 3. README Preview Card (Native HF Model Card: Frontmatter + Shields + Markdown + Images)
             theme::glass_card().show(ui, |ui| {
-                ui.strong("README");
+                ui.horizontal(|ui| {
+                    ui.strong("Model Card (README)");
+                    if app.hf_ui.repo_readme.as_ref().is_some_and(|r| r.is_ok()) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let toggle_lbl = if app.hf_ui.readme_show_full {
+                                "Show Less"
+                            } else {
+                                "Show Full"
+                            };
+                            if ui.small_button(toggle_lbl).clicked() {
+                                app.hf_ui.readme_show_full = !app.hf_ui.readme_show_full;
+                            }
+                        });
+                    }
+                });
                 ui.separator();
                 if app.hf_ui.fetching_readme {
                     ui.weak("Loading README.md from Hugging Face...");
-                } else if let Some(Ok(readme)) = &app.hf_ui.repo_readme {
-                    render_readme_markdown(ui, readme);
+                } else if let Some(Ok(doc)) = app.hf_ui.repo_readme.clone() {
+                    let mut show_full = app.hf_ui.readme_show_full;
+                    render_readme_doc(ui, &doc, &app.hf_ui.readme_images, &mut show_full);
+                    app.hf_ui.readme_show_full = show_full;
                 } else if let Some(Err(e)) = &app.hf_ui.repo_readme {
                     ui.weak(e);
                 } else {
@@ -813,68 +815,281 @@ fn format_host_spec_summary(host: HostSpec, physical_cores: usize) -> String {
     }
 }
 
-fn render_readme_markdown(ui: &mut egui::Ui, md: &str) {
-    let mut in_code = false;
-    let mut code_buf = String::new();
-    let mut table_rows: Vec<Vec<String>> = Vec::new();
-    let mut table_idx = 0usize;
-    let mut rendered_lines = 0usize;
-
-    let flush_table = |ui: &mut egui::Ui, rows: &mut Vec<Vec<String>>, tidx: &mut usize| {
-        if rows.is_empty() {
-            return;
-        }
-        render_markdown_table(ui, rows, *tidx);
-        *tidx += 1;
-        rows.clear();
+fn parse_badge_color(hex: Option<&str>) -> egui::Color32 {
+    let Some(raw) = hex else {
+        return theme::ACCENT_BLUE;
     };
+    let s = raw.trim().trim_start_matches('#');
+    match s.to_ascii_lowercase().as_str() {
+        "brightgreen" | "green" | "success" => return theme::ACCENT_GREEN,
+        "blue" | "informational" => return theme::ACCENT_BLUE,
+        "yellow" | "yellowgreen" | "orange" | "important" => return theme::ACCENT_AMBER,
+        "red" | "critical" => return theme::ACCENT_RED,
+        "blueviolet" | "purple" => return theme::ACCENT_PURPLE,
+        "lightgrey" | "gray" | "grey" => return egui::Color32::from_rgb(100, 100, 108),
+        _ => {}
+    }
+    if s.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..2], 16),
+            u8::from_str_radix(&s[2..4], 16),
+            u8::from_str_radix(&s[4..6], 16),
+        ) {
+            return egui::Color32::from_rgb(r, g, b);
+        }
+    }
+    theme::ACCENT_BLUE
+}
 
-    for raw_line in md.lines() {
-        if rendered_lines > 160 {
-            flush_table(ui, &mut table_rows, &mut table_idx);
-            ui.weak("... (open on Hugging Face for full README)");
-            break;
-        }
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            flush_table(ui, &mut table_rows, &mut table_idx);
-            if in_code {
-                render_code_block(ui, &code_buf);
-                code_buf.clear();
-                in_code = false;
-            } else {
-                in_code = true;
+fn render_readme_doc(
+    ui: &mut egui::Ui,
+    doc: &hf::HfReadmeDoc,
+    images: &std::collections::HashMap<String, super::ReadmeImageState>,
+    show_full: &mut bool,
+) {
+    // 1. YAML Frontmatter Metadata Pills (like Hugging Face page header)
+    let meta = &doc.meta;
+    let has_meta = meta.pipeline_tag.is_some()
+        || meta.library_name.is_some()
+        || meta.license.is_some()
+        || !meta.languages.is_empty()
+        || !meta.datasets.is_empty()
+        || !meta.tags.is_empty();
+    if has_meta {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+            if let Some(ref pipe) = meta.pipeline_tag {
+                draw_spec_badge(ui, pipe, theme::ACCENT_CYAN);
             }
-            continue;
-        }
-        if in_code {
-            if !code_buf.is_empty() {
-                code_buf.push('\n');
+            if let Some(ref lib) = meta.library_name {
+                draw_spec_badge(ui, lib, theme::ACCENT_BLUE);
             }
-            code_buf.push_str(raw_line);
-            continue;
-        }
-
-        // Detect Markdown table rows (`| col1 | col2 |`)
-        if is_markdown_table_line(trimmed) {
-            if !is_markdown_table_separator(trimmed) {
-                let cells = parse_markdown_table_cells(trimmed);
-                if !cells.is_empty() {
-                    table_rows.push(cells);
-                    rendered_lines += 1;
+            if let Some(ref lic) = meta.license {
+                let lbl = format!("License: {lic}");
+                if let Some(ref url) = meta.license_link {
+                    let resp = ui
+                        .small_button(egui::RichText::new(lbl).color(theme::ACCENT_AMBER).size(10.5))
+                        .on_hover_text(url);
+                    if resp.clicked() {
+                        open_external_url(url);
+                    }
+                } else {
+                    draw_spec_badge(ui, &lbl, theme::ACCENT_AMBER);
                 }
             }
+            for lang in meta.languages.iter().take(4) {
+                draw_spec_badge(ui, lang, theme::TEXT_SECONDARY);
+            }
+            for ds in meta.datasets.iter().take(2) {
+                draw_spec_badge(ui, &format!("Dataset: {ds}"), theme::ACCENT_GREEN);
+            }
+            for tag in meta.tags.iter().take(6) {
+                draw_spec_badge(ui, tag, theme::TEXT_SECONDARY);
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    // 2. Native Shields.io Vector Badges (zero SVG / zero network)
+    if !doc.badges.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            for badge in &doc.badges {
+                let col = parse_badge_color(badge.color_hex.as_deref());
+                let text = if badge.label.is_empty() {
+                    badge.message.clone()
+                } else if badge.message.is_empty() {
+                    badge.label.clone()
+                } else {
+                    format!("{}: {}", badge.label, badge.message)
+                };
+                let fill = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 36);
+                let stroke = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 140);
+                let btn = egui::Button::new(
+                    egui::RichText::new(&text)
+                        .size(11.0)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.0, stroke))
+                .corner_radius(egui::CornerRadius::same(4));
+                let mut resp = ui.add(btn);
+                if let Some(ref url) = badge.link_url {
+                    resp = resp.on_hover_text(url);
+                    if resp.clicked() {
+                        open_external_url(url);
+                    }
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    // 3. Rich Markdown + Safe HTML + Inline Resolved Images
+    render_readme_markdown(ui, &doc.markdown, images, show_full);
+}
+
+fn render_readme_markdown(
+    ui: &mut egui::Ui,
+    md: &str,
+    images: &std::collections::HashMap<String, super::ReadmeImageState>,
+    show_full: &mut bool,
+) {
+    let lines: Vec<&str> = md.lines().collect();
+    let max_lines = if *show_full { usize::MAX } else { 180 };
+    let mut idx = 0usize;
+    let mut table_idx = 0usize;
+    let mut details_idx = 0usize;
+    let mut rendered_lines = 0usize;
+
+    while idx < lines.len() {
+        if rendered_lines >= max_lines {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.weak(format!(
+                    "... ({} more lines hidden)",
+                    lines.len().saturating_sub(idx)
+                ));
+                if ui.small_button("Show Full README").clicked() {
+                    *show_full = true;
+                }
+            });
+            break;
+        }
+
+        let trimmed = lines[idx].trim();
+
+        // Collapsible <details> block -> native egui::CollapsingHeader
+        if let Some(title) = trimmed.strip_prefix(":::details ") {
+            let mut inner = Vec::new();
+            idx += 1;
+            while idx < lines.len() && lines[idx].trim() != ":::enddetails" {
+                inner.push(lines[idx]);
+                idx += 1;
+            }
+            if idx < lines.len() {
+                idx += 1;
+            }
+            let inner_md = inner.join("\n");
+            let mut inner_full = true;
+            ui.add_space(3.0);
+            egui::CollapsingHeader::new(
+                egui::RichText::new(title).strong().color(theme::ACCENT_CYAN),
+            )
+            .id_salt(("hf_readme_details", details_idx))
+            .show(ui, |ui| {
+                render_readme_markdown(ui, &inner_md, images, &mut inner_full);
+            });
+            details_idx += 1;
+            rendered_lines += 2;
             continue;
-        } else if !table_rows.is_empty() {
-            flush_table(ui, &mut table_rows, &mut table_idx);
+        }
+
+        if trimmed == ":::enddetails" {
+            idx += 1;
+            continue;
+        }
+
+        // Inline resolved image directive (`:::img <url>|<alt>|<w>|<h>|<link>`)
+        // Group consecutive compact button/badge images side-by-side horizontally!
+        if let Some(first_rest) = trimmed.strip_prefix(":::img ") {
+            let first = parse_img_directive(first_rest);
+            if first.is_compact() {
+                let mut row = vec![first];
+                idx += 1;
+                while idx < lines.len() {
+                    let t = lines[idx].trim();
+                    if t.is_empty() {
+                        // Peek ahead to see if another compact image follows
+                        let next_non_empty = lines[idx + 1..]
+                            .iter()
+                            .position(|l| !l.trim().is_empty())
+                            .map(|off| idx + 1 + off);
+                        if let Some(ni) = next_non_empty {
+                            if let Some(r) = lines[ni].trim().strip_prefix(":::img ") {
+                                let cand = parse_img_directive(r);
+                                if cand.is_compact() {
+                                    idx = ni;
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if let Some(r) = t.strip_prefix(":::img ") {
+                        let cand = parse_img_directive(r);
+                        if cand.is_compact() {
+                            row.push(cand);
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    for img in &row {
+                        render_compact_readme_image(ui, img, images);
+                    }
+                });
+                ui.add_space(4.0);
+                rendered_lines += 2;
+                continue;
+            } else {
+                render_readme_image(ui, &first, images);
+                rendered_lines += 3;
+                idx += 1;
+                continue;
+            }
+        }
+
+        // Fenced code block
+        if trimmed.starts_with("```") {
+            let mut code_buf = String::new();
+            idx += 1;
+            while idx < lines.len() && !lines[idx].trim().starts_with("```") {
+                if !code_buf.is_empty() {
+                    code_buf.push('\n');
+                }
+                code_buf.push_str(lines[idx]);
+                idx += 1;
+            }
+            if idx < lines.len() {
+                idx += 1;
+            }
+            render_code_block(ui, &code_buf);
+            rendered_lines += 3;
+            continue;
+        }
+
+        // Markdown table block
+        if is_markdown_table_line(trimmed) {
+            let mut table_rows: Vec<Vec<String>> = Vec::new();
+            while idx < lines.len() && is_markdown_table_line(lines[idx].trim()) {
+                let t = lines[idx].trim();
+                if !is_markdown_table_separator(t) {
+                    let cells = parse_markdown_table_cells(t);
+                    if !cells.is_empty() {
+                        table_rows.push(cells);
+                        rendered_lines += 1;
+                    }
+                }
+                idx += 1;
+            }
+            render_markdown_table(ui, &table_rows, table_idx);
+            table_idx += 1;
+            continue;
         }
 
         if trimmed.is_empty() {
             ui.add_space(4.0);
+            idx += 1;
             continue;
         }
         if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             ui.separator();
+            idx += 1;
             continue;
         }
 
@@ -900,6 +1115,13 @@ fn render_readme_markdown(ui: &mut egui::Ui, md: &str) {
                     .size(12.5)
                     .color(theme::TEXT_PRIMARY),
             );
+        } else if let Some(h4) = trimmed.strip_prefix("#### ") {
+            ui.add_space(2.0);
+            ui.strong(
+                egui::RichText::new(strip_inline_markers(h4))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+            );
         } else if let Some(quote) = trimmed.strip_prefix('>') {
             let clean_q = quote.trim_start();
             if !clean_q.is_empty() {
@@ -912,7 +1134,7 @@ fn render_readme_markdown(ui: &mut egui::Ui, md: &str) {
                     .corner_radius(egui::CornerRadius::same(4))
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        ui.label(build_inline_layout_job(clean_q, 11.8));
+                        render_inline_rich_line(ui, clean_q, 11.8);
                     });
                 ui.add_space(2.0);
             }
@@ -923,17 +1145,322 @@ fn render_readme_markdown(ui: &mut egui::Ui, md: &str) {
             ui.horizontal_top(|ui| {
                 ui.add_space(6.0);
                 ui.colored_label(theme::ACCENT_CYAN, "-");
-                ui.label(build_inline_layout_job(bullet, 12.0));
+                ui.vertical(|ui| {
+                    render_inline_rich_line(ui, bullet, 12.0);
+                });
+            });
+        } else if let Some((num, rest)) = split_ordered_list_item(trimmed) {
+            ui.horizontal_top(|ui| {
+                ui.add_space(6.0);
+                ui.colored_label(theme::ACCENT_CYAN, num);
+                ui.vertical(|ui| {
+                    render_inline_rich_line(ui, rest, 12.0);
+                });
             });
         } else {
-            ui.label(build_inline_layout_job(trimmed, 12.0));
+            render_inline_rich_line(ui, trimmed, 12.0);
+        }
+        idx += 1;
+    }
+}
+
+fn split_ordered_list_item(s: &str) -> Option<(&str, &str)> {
+    let dot = s.find(". ")?;
+    if dot == 0 || dot > 3 {
+        return None;
+    }
+    if s[..dot].bytes().all(|b| b.is_ascii_digit()) {
+        Some((&s[..=dot], s[dot + 2..].trim_start()))
+    } else {
+        None
+    }
+}
+
+struct ReadmeImgDirective<'a> {
+    url: &'a str,
+    alt: &'a str,
+    html_w: Option<f32>,
+    html_h: Option<f32>,
+    link_url: Option<&'a str>,
+}
+
+impl<'a> ReadmeImgDirective<'a> {
+    fn is_compact(&self) -> bool {
+        if let Some(w) = self.html_w {
+            if w <= 260.0 {
+                return true;
+            }
+            if w > 260.0 {
+                return false;
+            }
+        }
+        if let Some(h) = self.html_h {
+            if h <= 72.0 {
+                return true;
+            }
+        }
+        // Linked images without an explicit wide width (e.g. Unsloth/Discord/Docs buttons)
+        self.link_url.is_some()
+    }
+}
+
+fn parse_img_directive(rest: &str) -> ReadmeImgDirective<'_> {
+    let mut parts = rest.splitn(5, '|');
+    let url = parts.next().unwrap_or("").trim();
+    let alt = parts.next().unwrap_or("").trim();
+    let html_w = parts.next().and_then(|s| s.trim().parse::<f32>().ok());
+    let html_h = parts.next().and_then(|s| s.trim().parse::<f32>().ok());
+    let link_url = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    ReadmeImgDirective {
+        url,
+        alt,
+        html_w,
+        html_h,
+        link_url,
+    }
+}
+
+fn render_compact_readme_image(
+    ui: &mut egui::Ui,
+    img: &ReadmeImgDirective<'_>,
+    images: &std::collections::HashMap<String, super::ReadmeImageState>,
+) {
+    match images.get(img.url) {
+        Some(super::ReadmeImageState::Ready(tex, [w, h])) => {
+            let max_w = img.html_w.unwrap_or(175.0).clamp(32.0, 240.0);
+            let max_h = img.html_h.unwrap_or(42.0).clamp(20.0, 64.0);
+            let scale = (max_w / (*w as f32).max(1.0))
+                .min(max_h / (*h as f32).max(1.0))
+                .min(1.0);
+            let size = egui::vec2((*w as f32) * scale, (*h as f32) * scale);
+            let mut resp = ui.add(
+                egui::Image::new((tex.id(), size))
+                    .corner_radius(4.0)
+                    .sense(egui::Sense::click()),
+            );
+            if let Some(link) = img.link_url {
+                resp = resp.on_hover_text(link);
+                if resp.clicked() {
+                    open_external_url(link);
+                }
+            } else if !img.alt.is_empty() {
+                resp.on_hover_text(img.alt);
+            }
+        }
+        Some(super::ReadmeImageState::Loading) => {
+            let lbl = if img.alt.is_empty() {
+                "Loading..."
+            } else {
+                img.alt
+            };
+            draw_spec_badge(ui, lbl, theme::TEXT_SECONDARY);
+        }
+        _ => {
+            if !img.alt.is_empty() {
+                if let Some(link) = img.link_url {
+                    if ui
+                        .small_button(egui::RichText::new(img.alt).color(theme::ACCENT_CYAN))
+                        .on_hover_text(link)
+                        .clicked()
+                    {
+                        open_external_url(link);
+                    }
+                } else {
+                    draw_spec_badge(ui, img.alt, theme::TEXT_SECONDARY);
+                }
+            }
         }
     }
+}
 
-    flush_table(ui, &mut table_rows, &mut table_idx);
-    if in_code && !code_buf.is_empty() {
-        render_code_block(ui, &code_buf);
+fn render_readme_image(
+    ui: &mut egui::Ui,
+    img: &ReadmeImgDirective<'_>,
+    images: &std::collections::HashMap<String, super::ReadmeImageState>,
+) {
+    ui.add_space(4.0);
+    match images.get(img.url) {
+        Some(super::ReadmeImageState::Ready(tex, [w, h])) => {
+            let avail_w = (ui.available_width() - 16.0).max(160.0);
+            let max_w = img.html_w.map(|hw| hw.min(avail_w)).unwrap_or(avail_w);
+            let max_h = img.html_h.map(|hh| hh.min(360.0)).unwrap_or(360.0);
+            let scale = (max_w / (*w as f32).max(1.0))
+                .min(max_h / (*h as f32).max(1.0))
+                .min(1.0);
+            let size = egui::vec2((*w as f32) * scale, (*h as f32) * scale);
+            egui::Frame::new()
+                .fill(theme::VS_INPUT)
+                .stroke(egui::Stroke::new(1.0, theme::VS_BORDER))
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        let mut resp = ui.add(
+                            egui::Image::new((tex.id(), size))
+                                .corner_radius(3.0)
+                                .sense(egui::Sense::click()),
+                        );
+                        if let Some(link) = img.link_url {
+                            resp = resp.on_hover_text(link);
+                            if resp.clicked() {
+                                open_external_url(link);
+                            }
+                        }
+                        if !img.alt.is_empty() {
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(img.alt)
+                                    .size(10.5)
+                                    .color(theme::TEXT_SECONDARY)
+                                    .italics(),
+                            );
+                        }
+                    });
+                });
+        }
+        Some(super::ReadmeImageState::Loading) => {
+            egui::Frame::new()
+                .fill(theme::VS_INPUT)
+                .stroke(egui::Stroke::new(1.0, theme::VS_BORDER))
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    let lbl = if img.alt.is_empty() {
+                        "Loading image...".to_string()
+                    } else {
+                        format!("Loading image: {}...", img.alt)
+                    };
+                    ui.weak(lbl);
+                });
+        }
+        _ => {
+            if !img.alt.is_empty() {
+                ui.weak(format!("[Image: {}]", img.alt));
+            }
+        }
     }
+    ui.add_space(4.0);
+}
+
+enum InlineSegment {
+    Text(String),
+    Link { label: String, url: String },
+}
+
+fn split_inline_links(raw: &str) -> Vec<InlineSegment> {
+    let mut segs = Vec::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    let mut text_buf = String::new();
+
+    while i < chars.len() {
+        let is_img = chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[';
+        if is_img || chars[i] == '[' {
+            let start_b = if is_img { i + 1 } else { i };
+            let mut depth = 0usize;
+            let mut end_b = None;
+            for j in start_b..chars.len() {
+                if chars[j] == '[' {
+                    depth += 1;
+                } else if chars[j] == ']' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end_b = Some(j);
+                        break;
+                    }
+                }
+            }
+            if let Some(eb) = end_b {
+                if eb + 1 < chars.len() && chars[eb + 1] == '(' {
+                    if let Some(ep) = chars[eb + 2..].iter().position(|&c| c == ')') {
+                        let label: String = chars[start_b + 1..eb].iter().collect();
+                        let url: String = chars[eb + 2..eb + 2 + ep].iter().collect();
+                        if !is_img && (url.starts_with("http://") || url.starts_with("https://")) {
+                            if !text_buf.is_empty() {
+                                segs.push(InlineSegment::Text(std::mem::take(&mut text_buf)));
+                            }
+                            let clean_lbl = strip_inline_markers(&label);
+                            segs.push(InlineSegment::Link {
+                                label: if clean_lbl.is_empty() {
+                                    url.clone()
+                                } else {
+                                    clean_lbl
+                                },
+                                url,
+                            });
+                            i = eb + 2 + ep + 1;
+                            continue;
+                        } else if !is_img {
+                            // Anchor link like (#benchmarks) -> keep clean label text
+                            text_buf.push_str(&strip_md_links(&label));
+                            i = eb + 2 + ep + 1;
+                            continue;
+                        } else {
+                            // Skip inline image markdown
+                            i = eb + 2 + ep + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        text_buf.push(chars[i]);
+        i += 1;
+    }
+    if !text_buf.is_empty() {
+        segs.push(InlineSegment::Text(text_buf));
+    }
+    segs
+}
+
+/// Render a line of Markdown with **bold**, *italic*, `code`, and clickable `[label](https://...)` links.
+fn render_inline_rich_line(ui: &mut egui::Ui, raw: &str, font_size: f32) {
+    // Handle whole-line italic wrapper `*...*` cleanly even when it contains inline links
+    let trimmed = raw.trim();
+    let (effective, line_italic) = if trimmed.len() >= 2
+        && trimmed.starts_with('*')
+        && !trimmed.starts_with("**")
+        && trimmed.ends_with('*')
+        && !trimmed.ends_with("**")
+    {
+        (&trimmed[1..trimmed.len() - 1], true)
+    } else {
+        (raw, false)
+    };
+
+    let segs = split_inline_links(effective);
+    let has_links = segs.iter().any(|s| matches!(s, InlineSegment::Link { .. }));
+    if !has_links {
+        ui.label(build_inline_layout_job_styled(effective, font_size, line_italic));
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for seg in segs {
+            match seg {
+                InlineSegment::Text(t) => {
+                    if !t.is_empty() {
+                        ui.label(build_inline_layout_job_styled(&t, font_size, line_italic));
+                    }
+                }
+                InlineSegment::Link { label, url } => {
+                    let mut rt = egui::RichText::new(label)
+                        .size(font_size)
+                        .color(theme::ACCENT_CYAN);
+                    if line_italic {
+                        rt = rt.italics();
+                    }
+                    if ui
+                        .add(egui::Link::new(rt))
+                        .on_hover_text(&url)
+                        .clicked()
+                    {
+                        open_external_url(&url);
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn is_markdown_table_line(trimmed: &str) -> bool {
@@ -1002,6 +1529,7 @@ fn render_markdown_table(ui: &mut egui::Ui, rows: &[Vec<String>], table_idx: usi
 
 fn render_code_block(ui: &mut egui::Ui, code: &str) {
     ui.add_space(3.0);
+    let trimmed_code = code.trim_end();
     egui::Frame::new()
         .fill(theme::VS_INPUT)
         .stroke(egui::Stroke::new(1.0_f32, theme::VS_BORDER))
@@ -1009,11 +1537,24 @@ fn render_code_block(ui: &mut egui::Ui, code: &str) {
         .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(code.trim_end())
-                    .font(egui::FontId::monospace(11.5))
-                    .color(theme::TEXT_PRIMARY),
-            );
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    if ui
+                        .small_button("Copy")
+                        .on_hover_text("Copy code snippet")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(trimmed_code.to_string());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
+                        ui.label(
+                            egui::RichText::new(trimmed_code)
+                                .font(egui::FontId::monospace(11.5))
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    });
+                });
+            });
         });
     ui.add_space(3.0);
 }
@@ -1065,18 +1606,34 @@ fn strip_inline_markers(s: &str) -> String {
     strip_md_links(s).replace("**", "").replace('`', "")
 }
 
-/// Build an `egui::text::LayoutJob` rendering `**bold**` and `` `code` `` cleanly with no raw syntax.
+/// Build an `egui::text::LayoutJob` rendering `**bold**`, `*italic*`, and `` `code` `` cleanly.
 fn build_inline_layout_job(raw: &str, font_size: f32) -> egui::text::LayoutJob {
+    build_inline_layout_job_styled(raw, font_size, false)
+}
+
+fn build_inline_layout_job_styled(
+    raw: &str,
+    font_size: f32,
+    base_italic: bool,
+) -> egui::text::LayoutJob {
     let text = strip_md_links(raw);
     let mut job = egui::text::LayoutJob::default();
     let normal_fmt = egui::TextFormat {
         font_id: egui::FontId::proportional(font_size),
         color: theme::TEXT_SECONDARY,
+        italics: base_italic,
+        ..Default::default()
+    };
+    let italic_fmt = egui::TextFormat {
+        font_id: egui::FontId::proportional(font_size),
+        color: theme::TEXT_SECONDARY,
+        italics: true,
         ..Default::default()
     };
     let bold_fmt = egui::TextFormat {
         font_id: egui::FontId::proportional(font_size),
         color: theme::TEXT_PRIMARY,
+        italics: base_italic,
         ..Default::default()
     };
     let code_fmt = egui::TextFormat {
@@ -1089,10 +1646,15 @@ fn build_inline_layout_job(raw: &str, font_size: f32) -> egui::text::LayoutJob {
     let bytes = text.as_bytes();
     let mut i = 0;
     let mut in_bold = false;
+    let mut in_italic = false;
     let mut in_code = false;
     let mut buf = String::new();
 
-    let flush = |job: &mut egui::text::LayoutJob, buf: &mut String, bold: bool, code: bool| {
+    let flush = |job: &mut egui::text::LayoutJob,
+                 buf: &mut String,
+                 bold: bool,
+                 italic: bool,
+                 code: bool| {
         if buf.is_empty() {
             return;
         }
@@ -1100,6 +1662,8 @@ fn build_inline_layout_job(raw: &str, font_size: f32) -> egui::text::LayoutJob {
             code_fmt.clone()
         } else if bold {
             bold_fmt.clone()
+        } else if italic {
+            italic_fmt.clone()
         } else {
             normal_fmt.clone()
         };
@@ -1109,13 +1673,22 @@ fn build_inline_layout_job(raw: &str, font_size: f32) -> egui::text::LayoutJob {
 
     while i < bytes.len() {
         if !in_code && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
-            flush(&mut job, &mut buf, in_bold, in_code);
+            flush(&mut job, &mut buf, in_bold, in_italic, in_code);
             in_bold = !in_bold;
             i += 2;
             continue;
         }
+        if !in_code && bytes[i] == b'*' {
+            // Only toggle italic if there is a closing '*' ahead (or we're closing an open italic)
+            if in_italic || text[i + 1..].contains('*') {
+                flush(&mut job, &mut buf, in_bold, in_italic, in_code);
+                in_italic = !in_italic;
+                i += 1;
+                continue;
+            }
+        }
         if bytes[i] == b'`' {
-            flush(&mut job, &mut buf, in_bold, in_code);
+            flush(&mut job, &mut buf, in_bold, in_italic, in_code);
             in_code = !in_code;
             i += 1;
             continue;
@@ -1127,7 +1700,7 @@ fn build_inline_layout_job(raw: &str, font_size: f32) -> egui::text::LayoutJob {
             break;
         }
     }
-    flush(&mut job, &mut buf, in_bold, in_code);
+    flush(&mut job, &mut buf, in_bold, in_italic, in_code);
     job
 }
 
@@ -1148,143 +1721,7 @@ fn open_external_url(url: &str) {
     }
 }
 
-fn draw_downloads_panel(app: &mut LlamaLauncherApp, ui: &mut egui::Ui) {
-    let mut pause_id: Option<String> = None;
-    let mut resume_id: Option<String> = None;
-    let mut cancel_delete_id: Option<String> = None;
-    let mut clear_completed = false;
-
-    theme::glass_card().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.strong(format!("Downloads ({})", app.hf_ui.jobs.len()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let any_done = app
-                    .hf_ui
-                    .jobs
-                    .iter()
-                    .any(|j| matches!(j.record.status, DownloadJobStatus::Completed));
-                if any_done && ui.button("Clear Completed").clicked() {
-                    clear_completed = true;
-                }
-            });
-        });
-        ui.separator();
-
-        egui::ScrollArea::vertical()
-            .id_salt("hf_downloads_scroll")
-            .max_height(185.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for job in &app.hf_ui.jobs {
-                    let rec = &job.record;
-                    let pct = if rec.total_bytes > 0 {
-                        (rec.downloaded_bytes as f64 / rec.total_bytes as f64).clamp(0.0, 1.0)
-                            as f32
-                    } else {
-                        0.0
-                    };
-
-                    ui.horizontal(|ui| {
-                        let (status_txt, status_col) = match &rec.status {
-                            DownloadJobStatus::Downloading => {
-                                (format!("{}x", rec.connections), theme::ACCENT_BLUE)
-                            }
-                            DownloadJobStatus::Queued => {
-                                ("Queued".to_string(), theme::TEXT_SECONDARY)
-                            }
-                            DownloadJobStatus::Paused => ("Paused".to_string(), theme::ACCENT_AMBER),
-                            DownloadJobStatus::Completed => {
-                                ("Done".to_string(), theme::ACCENT_GREEN)
-                            }
-                            DownloadJobStatus::Failed(_) => {
-                                ("Failed".to_string(), theme::ACCENT_RED)
-                            }
-                        };
-
-                        ui.colored_label(status_col, format!("[{status_txt}]"));
-                        let title = if !job.current_file_label.is_empty()
-                            && matches!(rec.status, DownloadJobStatus::Downloading)
-                        {
-                            format!("{} — {}", rec.repo_id, job.current_file_label)
-                        } else {
-                            format!("{} — {}", rec.repo_id, rec.display_name)
-                        };
-                        ui.add(egui::Label::new(title).truncate());
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            match &rec.status {
-                                DownloadJobStatus::Downloading | DownloadJobStatus::Queued => {
-                                    if ui.small_button("Cancel").clicked() {
-                                        cancel_delete_id = Some(rec.id.clone());
-                                    }
-                                    if ui.small_button("Pause").clicked() {
-                                        pause_id = Some(rec.id.clone());
-                                    }
-                                }
-                                DownloadJobStatus::Paused | DownloadJobStatus::Failed(_) => {
-                                    if ui.small_button("Delete").clicked() {
-                                        cancel_delete_id = Some(rec.id.clone());
-                                    }
-                                    if ui.small_button("Resume").clicked() {
-                                        resume_id = Some(rec.id.clone());
-                                    }
-                                }
-                                DownloadJobStatus::Completed => {
-                                    if ui.small_button("Remove").clicked() {
-                                        cancel_delete_id = Some(rec.id.clone());
-                                    }
-                                }
-                            }
-
-                            if matches!(rec.status, DownloadJobStatus::Downloading) {
-                                let mb_s = job.speed_bps / (1024.0 * 1024.0);
-                                let eta = if job.speed_bps > 1024.0
-                                    && rec.total_bytes > rec.downloaded_bytes
-                                {
-                                    let secs = ((rec.total_bytes - rec.downloaded_bytes) as f64
-                                        / job.speed_bps)
-                                        as u64;
-                                    format!(" | ETA {}", format_eta(secs))
-                                } else {
-                                    String::new()
-                                };
-                                ui.weak(format!("{mb_s:.1} MB/s{eta}"));
-                            }
-
-                            ui.weak(format!(
-                                "{} / {} ({:.0}%)",
-                                format_bytes(rec.downloaded_bytes),
-                                format_bytes(rec.total_bytes),
-                                pct * 100.0
-                            ));
-                        });
-                    });
-
-                    paint_segmented_progress_bar(ui, &job.chunk_ratios, pct, &rec.status);
-
-                    if let DownloadJobStatus::Failed(err) = &rec.status {
-                        ui.colored_label(theme::ACCENT_RED, err);
-                    }
-                    ui.add_space(5.0);
-                }
-            });
-    });
-
-    if let Some(id) = pause_id {
-        app.pause_hf_download_job(&id);
-    }
-    if let Some(id) = resume_id {
-        app.resume_hf_download_job(&id);
-    }
-    if let Some(id) = cancel_delete_id {
-        app.cancel_and_remove_hf_download_job(&id);
-    }
-    if clear_completed {
-        app.clear_completed_hf_downloads();
-    }
-}
-
-fn paint_segmented_progress_bar(
+pub(crate) fn paint_segmented_progress_bar(
     ui: &mut egui::Ui,
     chunk_ratios: &[f32],
     overall_pct: f32,
@@ -1355,7 +1792,7 @@ fn format_compact_count(n: u64) -> String {
     }
 }
 
-fn format_eta(secs: u64) -> String {
+pub(crate) fn format_eta(secs: u64) -> String {
     if secs >= 3600 {
         format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
     } else if secs >= 60 {

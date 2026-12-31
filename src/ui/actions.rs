@@ -1,5 +1,5 @@
 use super::{
-    ActiveDownload, AppCommand, AsyncUiEvent, HfJobUiState, LlamaLauncherApp, QuickTestOutput,
+    AppCommand, AsyncUiEvent, HfJobUiState, LlamaLauncherApp, QuickTestOutput,
 };
 use crate::benchmark::run_benchmark_sweep;
 use crate::gguf::GgufMetadata;
@@ -311,9 +311,6 @@ impl LlamaLauncherApp {
     }
 
     pub fn trigger_llama_download(&mut self, asset_idx: usize) {
-        if self.active_download.is_some() {
-            return;
-        }
         let Some(Ok(rel)) = &self.latest_release else {
             return;
         };
@@ -322,24 +319,65 @@ impl LlamaLauncherApp {
         };
         let companion = updater::find_companion_cudart(&asset, &rel.all_assets);
         let tag = rel.tag_name.clone();
+        let dedup_key = format!("llama:{tag}:{}", asset.name);
+        if self
+            .binary_downloads
+            .iter()
+            .any(|b| b.dedup_key == dedup_key && b.status.is_active())
+        {
+            self.open_downloads_drawer();
+            self.notify(
+                super::notifications::NotificationLevel::Warning,
+                super::notifications::NotificationCategory::Download,
+                format!("Download already in progress for {}", asset.name),
+            );
+            return;
+        }
+
+        let job_id = self.next_binary_dl_id;
+        self.next_binary_dl_id = self.next_binary_dl_id.wrapping_add(1).max(1);
+        let conns = self.config.hf_parallel_connections.clamp(1, 8);
+        let total = asset
+            .size_bytes
+            .saturating_add(companion.as_ref().map(|c| c.size_bytes).unwrap_or(0));
         let cancel = CancellationToken::new();
-        self.active_download = Some(ActiveDownload {
-            label: asset.name.clone(),
-            status: format!("Starting download of {}...", asset.name),
-            downloaded: 0,
-            total: asset.size_bytes,
-            cancel: cancel.clone(),
-        });
+        self.binary_downloads.insert(
+            0,
+            super::downloads_panel::BinaryDownloadJob {
+                id: job_id,
+                kind: super::downloads_panel::BinaryDownloadKind::LlamaServer,
+                dedup_key,
+                label: format!("{tag} — {}", asset.name),
+                status: super::downloads_panel::BinaryDownloadStatus::Downloading,
+                status_detail: format!("Starting parallel download ({conns}x)..."),
+                downloaded: 0,
+                total,
+                speed_bps: 0.0,
+                chunk_ratios: Vec::new(),
+                connections: conns,
+                started_at: chrono::Local::now(),
+                dest_path: None,
+                cancel: Some(cancel.clone()),
+            },
+        );
+        self.open_downloads_drawer();
+        self.notify(
+            super::notifications::NotificationLevel::Info,
+            super::notifications::NotificationCategory::Download,
+            format!("Started llama.cpp download ({conns}x): {}", asset.name),
+        );
 
         let dest_root = store::binaries_dir();
         let tx = self.dl_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
             updater::download_and_install_llama_asset(
+                job_id,
                 asset,
                 companion,
                 tag,
                 dest_root,
+                conns,
                 cancel,
                 tx,
                 move || ctx.request_repaint(),
@@ -496,6 +534,8 @@ impl LlamaLauncherApp {
         self.hf_ui.repo_files = None;
         self.hf_ui.fetching_readme = true;
         self.hf_ui.repo_readme = None;
+        self.hf_ui.readme_images.clear();
+        self.hf_ui.readme_show_full = false;
         let token = self.effective_hf_token();
         let tx = self.async_tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -515,16 +555,34 @@ impl LlamaLauncherApp {
         });
     }
 
+    pub fn trigger_readme_images(&mut self, repo_id: String, urls: Vec<String>) {
+        let token = self.effective_hf_token();
+        for url in urls {
+            if self.hf_ui.readme_images.contains_key(&url) {
+                continue;
+            }
+            self.hf_ui
+                .readme_images
+                .insert(url.clone(), super::ReadmeImageState::Loading);
+            let tx = self.async_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            let repo_c = repo_id.clone();
+            let tok_c = token.clone();
+            self.rt.spawn(async move {
+                let result = hf::fetch_and_decode_readme_image(&url, tok_c.as_deref()).await;
+                let _ = tx.send(AsyncUiEvent::HfReadmeImage {
+                    repo_id: repo_c,
+                    url,
+                    result,
+                });
+                ctx.request_repaint();
+            });
+        }
+    }
+
     pub fn persist_hf_downloads(&self) {
         let recs: Vec<DownloadJobRecord> = self.hf_ui.jobs.iter().map(|j| j.record.clone()).collect();
         let _ = store::save_downloads(&recs);
-    }
-
-    pub fn has_active_hf_download(&self) -> bool {
-        self.hf_ui
-            .jobs
-            .iter()
-            .any(|j| matches!(j.record.status, DownloadJobStatus::Downloading))
     }
 
     pub fn start_hf_download_job(
@@ -590,7 +648,89 @@ impl LlamaLauncherApp {
         );
         self.persist_hf_downloads();
         self.spawn_hf_download_task(record, cancel);
-        self.set_toast(format!("Started parallel download ({conns}x) [{job_id:.8}]"));
+        self.open_downloads_drawer();
+        self.notify(
+            super::notifications::NotificationLevel::Info,
+            super::notifications::NotificationCategory::Download,
+            format!("Started parallel download ({conns}x) [{job_id:.8}]"),
+        );
+    }
+
+    pub fn pause_all_hf_downloads(&mut self) {
+        for job in &mut self.hf_ui.jobs {
+            if matches!(
+                job.record.status,
+                DownloadJobStatus::Downloading | DownloadJobStatus::Queued
+            ) {
+                if let Some(tok) = job.cancel.take() {
+                    tok.cancel();
+                }
+                job.record.status = DownloadJobStatus::Paused;
+                job.speed_bps = 0.0;
+            }
+        }
+        self.persist_hf_downloads();
+    }
+
+    pub fn resume_all_hf_downloads(&mut self) {
+        let paused_ids: Vec<String> = self
+            .hf_ui
+            .jobs
+            .iter()
+            .filter(|j| matches!(j.record.status, DownloadJobStatus::Paused))
+            .map(|j| j.record.id.clone())
+            .collect();
+        for id in paused_ids {
+            self.resume_hf_download_job(&id);
+        }
+    }
+
+    pub fn cancel_binary_download(&mut self, job_id: u64) {
+        if let Some(job) = self.binary_downloads.iter_mut().find(|b| b.id == job_id) {
+            if let Some(tok) = job.cancel.take() {
+                tok.cancel();
+            }
+            job.status = super::downloads_panel::BinaryDownloadStatus::Cancelled;
+            job.status_detail = "Cancelling...".to_string();
+            job.speed_bps = 0.0;
+        }
+    }
+
+    pub fn remove_binary_download(&mut self, job_id: u64) {
+        if let Some(pos) = self.binary_downloads.iter().position(|b| b.id == job_id) {
+            let job = self.binary_downloads.remove(pos);
+            if let Some(tok) = job.cancel {
+                tok.cancel();
+            }
+        }
+    }
+
+    pub fn clear_completed_downloads(&mut self) {
+        self.clear_completed_hf_downloads();
+        self.binary_downloads.retain(|b| !b.status.is_finished());
+    }
+
+    pub fn open_folder_in_explorer(&mut self, path: &std::path::Path) {
+        let target = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        let _ = std::fs::create_dir_all(target);
+        #[cfg(windows)]
+        let res = std::process::Command::new("explorer").arg(target).spawn();
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open").arg(target).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let res = std::process::Command::new("xdg-open").arg(target).spawn();
+
+        if let Err(e) = res {
+            self.notify(
+                super::notifications::NotificationLevel::Error,
+                super::notifications::NotificationCategory::System,
+                format!("Failed to open folder: {e}"),
+            );
+        }
     }
 
     pub fn pause_hf_download_job(&mut self, job_id: &str) {
@@ -732,40 +872,77 @@ impl LlamaLauncherApp {
     }
 
     pub fn trigger_magnitude_install(&mut self) {
-        if self.active_download.is_some() {
-            self.set_toast("Another download is already in progress.");
+        let dedup_key = "magnitude:latest".to_string();
+        if self
+            .binary_downloads
+            .iter()
+            .any(|b| b.dedup_key == dedup_key && b.status.is_active())
+        {
+            self.open_downloads_drawer();
+            self.notify(
+                super::notifications::NotificationLevel::Warning,
+                super::notifications::NotificationCategory::Download,
+                "Magnitude download is already in progress.",
+            );
             return;
         }
+        let job_id = self.next_binary_dl_id;
+        self.next_binary_dl_id = self.next_binary_dl_id.wrapping_add(1).max(1);
+        let conns = self.config.hf_parallel_connections.clamp(1, 8);
         let cancel = CancellationToken::new();
-        self.active_download = Some(ActiveDownload {
-            label: "Fetching Magnitude CLI release...".to_string(),
-            status: "Starting...".to_string(),
-            downloaded: 0,
-            total: 0,
-            cancel: cancel.clone(),
-        });
+        self.binary_downloads.insert(
+            0,
+            super::downloads_panel::BinaryDownloadJob {
+                id: job_id,
+                kind: super::downloads_panel::BinaryDownloadKind::Magnitude,
+                dedup_key,
+                label: "Magnitude CLI & Engine".to_string(),
+                status: super::downloads_panel::BinaryDownloadStatus::Downloading,
+                status_detail: "Fetching latest release metadata...".to_string(),
+                downloaded: 0,
+                total: 0,
+                speed_bps: 0.0,
+                chunk_ratios: Vec::new(),
+                connections: conns,
+                started_at: chrono::Local::now(),
+                dest_path: None,
+                cancel: Some(cancel.clone()),
+            },
+        );
+        self.open_downloads_drawer();
+        self.notify(
+            super::notifications::NotificationLevel::Info,
+            super::notifications::NotificationCategory::Download,
+            format!("Started Magnitude CLI & engine download ({conns}x)"),
+        );
+
         let tx = self.dl_tx.clone();
+        let ctx = self.egui_ctx.clone();
         let gh_token = {
             let s = self.config.github_token.trim();
             (!s.is_empty()).then(|| s.to_string())
         };
-        let binaries_root = crate::store::app_data_dir().join("binaries");
+        let binaries_root = crate::store::binaries_dir();
         self.rt.spawn(async move {
             match crate::updater::fetch_latest_magnitude_release(gh_token.as_deref(), false).await {
                 Ok(rel) => {
                     crate::updater::download_and_install_magnitude(
+                        job_id,
                         rel,
                         binaries_root,
+                        conns,
                         cancel,
                         tx,
-                        || {},
+                        move || ctx.request_repaint(),
                     )
                     .await;
                 }
                 Err(e) => {
-                    let _ = tx.send(DownloadEvent::Error(format!(
-                        "Failed fetching Magnitude release: {e}"
-                    )));
+                    let _ = tx.send(DownloadEvent::Error {
+                        job_id,
+                        error: format!("Failed fetching Magnitude release: {e}"),
+                    });
+                    ctx.request_repaint();
                 }
             }
         });

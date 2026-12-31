@@ -66,6 +66,27 @@ impl LlamaLauncherApp {
                             }
                         }
                         ui.separator();
+                        let dl_lbl = if self.downloads_drawer_open {
+                            "[x] Download Manager"
+                        } else {
+                            "[ ] Download Manager"
+                        };
+                        if ui.button(dl_lbl).clicked() {
+                            self.toggle_downloads_drawer();
+                            ui.close_menu();
+                        }
+                        let unread = self.notifications.unread_count();
+                        let notif_lbl = match (self.notifications.drawer_open, unread) {
+                            (true, 0) => "[x] Notification Center".to_string(),
+                            (true, n) => format!("[x] Notification Center ({n})"),
+                            (false, 0) => "[ ] Notification Center".to_string(),
+                            (false, n) => format!("[ ] Notification Center ({n})"),
+                        };
+                        if ui.button(notif_lbl).clicked() {
+                            self.toggle_notifications_drawer();
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button("Models Workspace").clicked() {
                             self.active_view = WorkspaceView::Models;
                             self.active_tab = AppTab::Editor;
@@ -334,41 +355,6 @@ impl LlamaLauncherApp {
             });
     }
 
-    pub fn draw_active_download_bar(&mut self, ui: &mut egui::Ui) {
-        let mut cancel_clicked = false;
-        if let Some(dl) = &self.active_download {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let frac = if dl.total > 0 {
-                    (dl.downloaded as f32 / dl.total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let mb_done = dl.downloaded as f64 / (1024.0 * 1024.0);
-                let mb_tot = dl.total as f64 / (1024.0 * 1024.0);
-                let text = if dl.total > 0 {
-                    format!("{} ({mb_done:.1}/{mb_tot:.1} MB)", dl.status)
-                } else {
-                    dl.status.clone()
-                };
-                ui.add(
-                    egui::ProgressBar::new(frac)
-                        .desired_width(420.0)
-                        .text(text),
-                );
-                if ui.small_button("Cancel").clicked() {
-                    cancel_clicked = true;
-                }
-            });
-        }
-        if cancel_clicked {
-            if let Some(dl) = &self.active_download {
-                dl.cancel.cancel();
-            }
-        }
-    }
-
-
     pub(super) fn draw_first_run_banner(&mut self, ctx: &egui::Context) {
         // First-Run Setup Banner when llama-server binary is not yet found on disk or PATH
         if self.resolved_llama_exe.is_none() && self.active_view == WorkspaceView::Models {
@@ -425,8 +411,8 @@ impl LlamaLauncherApp {
 
     pub(super) fn draw_status_bar(&mut self, ctx: &egui::Context) {
         // Visual Studio 2026 Dynamic Status Bar (#007ACC Ready | #68217A Running | #CA5100 Busy)
-        let active_hf = self.has_active_hf_download();
-        let status_bg = if self.bench.running || self.active_download.is_some() || active_hf {
+        let active_dl_count = self.active_download_count();
+        let status_bg = if self.bench.running || active_dl_count > 0 {
             theme::ACCENT_ORANGE
         } else if !self.instances.is_empty() {
             theme::ACCENT_PURPLE
@@ -443,10 +429,38 @@ impl LlamaLauncherApp {
                 ui.visuals_mut().extreme_bg_color =
                     egui::Color32::from_rgba_unmultiplied(0, 0, 0, 70);
                 ui.horizontal(|ui| {
-                    let msg_text = if let Some((msg, _)) = &self.toast {
-                        msg.clone()
-                    } else if let Some(dl) = &self.active_download {
-                        dl.status.clone()
+                    let mut open_dl_clicked = false;
+                    let mut open_notif_clicked = false;
+
+                    if let Some((msg, _)) = &self.toast {
+                        let resp = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(msg).color(egui::Color32::WHITE),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Click to open Notification Center");
+                        if resp.clicked() {
+                            open_notif_clicked = true;
+                        }
+                    } else if let Some(dl) = self
+                        .binary_downloads
+                        .iter()
+                        .find(|b| b.status.is_active())
+                    {
+                        let txt = format!("{} — {}", dl.kind.label(), dl.status_detail);
+                        let resp = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(txt).color(egui::Color32::WHITE),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Click to open Download Manager");
+                        if resp.clicked() {
+                            open_dl_clicked = true;
+                        }
                     } else if let Some(job) = self
                         .hf_ui
                         .jobs
@@ -460,24 +474,113 @@ impl LlamaLauncherApp {
                             0.0
                         };
                         let mb_s = job.speed_bps / (1024.0 * 1024.0);
-                        format!(
+                        let txt = format!(
                             "Downloading {} ({}x): {:.0}% | {:.1} MB/s",
                             job.record.repo_id, job.record.connections, pct, mb_s
-                        )
+                        );
+                        let resp = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(txt).color(egui::Color32::WHITE),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Click to open Download Manager");
+                        if resp.clicked() {
+                            open_dl_clicked = true;
+                        }
                     } else if self.bench.running {
-                        format!(
+                        let txt = format!(
                             "Benchmarking {}/{}: {}",
                             self.bench.current_idx, self.bench.total, self.bench.current_label
-                        )
+                        );
+                        ui.label(egui::RichText::new(txt).color(egui::Color32::WHITE));
                     } else if !self.instances.is_empty() {
-                        format!("Running {} llama-server instance(s)", self.instances.len())
+                        let txt =
+                            format!("Running {} llama-server instance(s)", self.instances.len());
+                        ui.label(egui::RichText::new(txt).color(egui::Color32::WHITE));
                     } else {
-                        "Ready".to_string()
-                    };
-                    ui.label(egui::RichText::new(msg_text).color(egui::Color32::WHITE));
+                        ui.label(egui::RichText::new("Ready").color(egui::Color32::WHITE));
+                    }
 
-                    // Right-aligned System Telemetry strip (Readiness + Monitor toggle + RAM + VRAM + GPU status)
+                    // Right-aligned System Telemetry & Global Panel Controls
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Notification Center button with unread count & severity color
+                        let unread = self.notifications.unread_count();
+                        let highest_lvl = self.notifications.highest_unread_level();
+                        let notif_lbl = if unread > 0 {
+                            format!("Notifications ({unread})")
+                        } else {
+                            "Notifications".to_string()
+                        };
+                        let notif_color = match highest_lvl {
+                            Some(super::notifications::NotificationLevel::Error) => {
+                                egui::Color32::from_rgb(255, 195, 195)
+                            }
+                            Some(super::notifications::NotificationLevel::Warning) => {
+                                egui::Color32::from_rgb(255, 232, 165)
+                            }
+                            _ => egui::Color32::WHITE,
+                        };
+                        let notif_btn = ui
+                            .small_button(egui::RichText::new(notif_lbl).color(notif_color))
+                            .on_hover_text("Toggle Notification Center");
+                        if unread > 0 {
+                            let dot_col = highest_lvl
+                                .map(|l| l.color())
+                                .unwrap_or(theme::ACCENT_CYAN);
+                            let dot_pos = egui::pos2(
+                                notif_btn.rect.right() - 4.0,
+                                notif_btn.rect.top() + 4.0,
+                            );
+                            ui.painter().circle_filled(dot_pos, 3.0, dot_col);
+                        }
+                        if notif_btn.clicked() {
+                            self.toggle_notifications_drawer();
+                        }
+
+                        // Download Manager button + live status bar progress bar when active
+                        let dl_lbl = if active_dl_count > 0 {
+                            format!("Downloads ({active_dl_count})")
+                        } else {
+                            "Downloads".to_string()
+                        };
+                        if ui
+                            .small_button(egui::RichText::new(dl_lbl).color(egui::Color32::WHITE))
+                            .on_hover_text("Toggle Centralized Download Manager")
+                            .clicked()
+                        {
+                            self.toggle_downloads_drawer();
+                        }
+
+                        if active_dl_count > 0 {
+                            let (dl_bytes, tot_bytes) = self.aggregate_active_download_progress();
+                            let frac = if tot_bytes > 0 {
+                                (dl_bytes as f64 / tot_bytes as f64).clamp(0.0, 1.0) as f32
+                            } else {
+                                0.0
+                            };
+                            let speed_mb = self.aggregate_download_speed_bps() / (1024.0 * 1024.0);
+                            let bar_txt = if tot_bytes > 0 {
+                                format!("DL {:.0}% | {:.1} MB/s", frac * 100.0, speed_mb)
+                            } else {
+                                "DL active...".to_string()
+                            };
+                            let bar_resp = ui
+                                .add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(142.0)
+                                        .fill(egui::Color32::from_rgba_unmultiplied(
+                                            255, 255, 255, 90,
+                                        ))
+                                        .text(bar_txt),
+                                )
+                                .on_hover_text("Click to open Download Manager");
+                            if bar_resp.interact(egui::Sense::click()).clicked() {
+                                open_dl_clicked = true;
+                            }
+                        }
+
                         let ready_badge = self
                             .prerun_report
                             .as_ref()
@@ -582,6 +685,13 @@ impl LlamaLauncherApp {
                             );
                         }
                     });
+
+                    if open_dl_clicked {
+                        self.open_downloads_drawer();
+                    }
+                    if open_notif_clicked {
+                        self.open_notifications_drawer();
+                    }
                 });
             });
     }

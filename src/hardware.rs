@@ -728,6 +728,7 @@ impl DiskIoRates {
 }
 
 /// Parse Linux `/proc/diskstats` summing sectors read/written across physical block devices (`nvme*n*`, `sd*`, `vd*`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_linux_diskstats_sectors(raw: &str) -> DiskIoSample {
     let mut read_sectors: u64 = 0;
     let mut write_sectors: u64 = 0;
@@ -767,6 +768,7 @@ pub fn query_disk_io_counters() -> Option<DiskIoSample> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum StorageKind {
     NvmeOrSsd,
     RotationalHdd,
@@ -789,6 +791,7 @@ impl StorageKind {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn classify_mount_fstype(fstype: &str) -> Option<StorageKind> {
     let lower = fstype.trim().to_ascii_lowercase();
     if lower == "nfs"
